@@ -738,16 +738,6 @@ static void theme_apply(int t)
 
 __attribute__((constructor)) static void theme_init(void) { theme_apply(0); }   /* the colours are variables: set the default before anything draws */
 
-/* Smart Pro joystick LED colour (Settings > Customizability). LEDS[0] (White) is the default. hex is the RRGGBB the LED driver takes. */
-struct ledcol { const char *name, *hex; };
-static const struct ledcol LEDS[] = {
-    {"White", "FFFFFF"}, {"Red", "FF0000"}, {"Orange", "FF6400"}, {"Yellow", "FFD000"}, {"Green", "00FF00"},
-    {"Cyan", "00FFFF"}, {"Blue", "0000FF"}, {"Purple", "A000FF"}, {"Pink", "FF2090"}, {"Off", "000000"},
-};
-#define NLEDS ((int)(sizeof LEDS / sizeof LEDS[0]))
-static int led_color;                                    /* index into LEDS[] */
-static int led_dirty;                                    /* a saved colour was loaded: the main loop applies it */
-
 #define STATUS_CY (LH * 58 / 1000)                        /* status bar (clock, battery, toast) centre line */
 #define STATUS_X (LW * 5 / 100)
 
@@ -1383,10 +1373,10 @@ static int tz_index(void)                              /* table entry in effect,
     return -1;
 }
 
-/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, homecols=, homehide=, homeorder= (the last four only when not the default) */
+/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, homecols=, homehide=, homeorder= (the last four only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
-    char tmp[160], dst[160], b[480];
+    char tmp[160], dst[160], b[400];
     if (!share_mounted) return -1;
     mkdir(cfg_dir, 0777);
     snprintf(dst, sizeof dst, "%s/rgos.cfg", cfg_dir);
@@ -1397,7 +1387,6 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     n += snprintf(b + n, sizeof b - (size_t)n, "flipx=%d\nflipy=%d\nclock12=%d\n", flip_x, flip_y, clock12);
     if (bright) n += snprintf(b + n, sizeof b - (size_t)n, "brightness=%d\n", bright);
     if (theme) n += snprintf(b + n, sizeof b - (size_t)n, "theme=%d\n", theme);
-    if (led_color) n += snprintf(b + n, sizeof b - (size_t)n, "ledcolor=%d\n", led_color);
     if (home_cols != HOME_COLS_DEF) n += snprintf(b + n, sizeof b - (size_t)n, "homecols=%d\n", home_cols);
     if (home_hidden) n += snprintf(b + n, sizeof b - (size_t)n, "homehide=%u\n", home_hidden);
     {
@@ -1433,11 +1422,6 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
         else if (!strncmp(line, "flipy=", 6)) flip_y = line[6] == '1';
         else if (!strncmp(line, "clock12=", 8)) clock12 = line[8] == '1';
         else if (!strncmp(line, "theme=", 6)) theme_apply(atoi(line + 6));   /* out of range = the default */
-        else if (!strncmp(line, "ledcolor=", 9)) {
-            int v = atoi(line + 9);
-            led_color = v >= 0 && v < NLEDS ? v : 0;      /* out of range = the default */
-            led_dirty = 1;                                /* applied by the main loop */
-        }
         else if (!strncmp(line, "homecols=", 9)) {
             int v = atoi(line + 9);
             if (v >= HOME_COLS_MIN && v <= HOME_COLS_MAX) home_cols = v;
@@ -1624,16 +1608,6 @@ static void gen_row(int i, struct row *r)
 static void cust_row(int i, struct row *r)
 {
     if (i == 1) { snprintf(r->label, sizeof r->label, "Home layout"); r->kind = RK_CHEV; return; }
-    if (i == 2) {
-        snprintf(r->label, sizeof r->label, "Joystick LEDs");
-#if defined(RGOS_EVDEV_PAD)
-        snprintf(r->value, sizeof r->value, "Not available");
-#else
-        snprintf(r->value, sizeof r->value, "%s", LEDS[led_color].name);
-#endif
-        r->kind = RK_PLAIN;
-        return;
-    }
     snprintf(r->label, sizeof r->label, "Color scheme");
     snprintf(r->value, sizeof r->value, "%s", THEMES[theme].name);
     r->kind = RK_PLAIN;
@@ -2198,7 +2172,7 @@ static void core_make_dirs(void)
     mkdir(p, 0777);
 }
 #define NSET 4
-#define NCUST 3
+#define NCUST 2
 #define NHL (NBTN + 2)
 #define NGEN 3
 #define NCTL 3
@@ -3066,29 +3040,6 @@ static void pad_power_on(void)
     usleep(100 * 1000);
 }
 
-/* Smart Pro joystick LEDs: after its start-up flashes the LED driver goes dark unless something sets a
- * steady effect, so write one (the chosen colour, full brightness, never ending). Plain sysfs writes; files
- * that do not exist (driver not loaded, other devices) are skipped silently. Unverified on hardware:
- * the led_anim names and effect number follow the stock TG5040 firmware. */
-#if !defined(RGOS_EVDEV_PAD)
-#define LED_DIR "/sys/class/led_anim/"
-static void pad_leds_on(void)
-{
-    static const char *const grp[] = {"l", "r", "m", "lr"};
-    char path[96];
-    sysfs_put(LED_DIR "max_scale", "255");
-    sysfs_put(LED_DIR "effect_enable", "1");
-    for (int i = 0; i < 4; i++) {
-        snprintf(path, sizeof path, LED_DIR "effect_rgb_hex_%s", grp[i]); sysfs_put(path, LEDS[led_color].hex);
-        snprintf(path, sizeof path, LED_DIR "effect_cycles_%s", grp[i]);  sysfs_put(path, "-1");
-        snprintf(path, sizeof path, LED_DIR "effect_duration_%s", grp[i]); sysfs_put(path, "1000");
-        snprintf(path, sizeof path, LED_DIR "effect_%s", grp[i]);         sysfs_put(path, "4");   /* 4 = static */
-    }
-}
-#else
-static void pad_leds_on(void) { }
-#endif
-
 /* ---- boot-time overrides from the kernel command line (rgos.<key>=<value>) ----
  * Device guesses that could not be checked on hardware can be fixed without touching the code:
  * rebuild with CMDLINE="... rgos.padl=ttyAS5 rgos.padr=ttyAS7 rgos.rot=270". */
@@ -3496,19 +3447,6 @@ static void theme_change(int dir)                      /* Settings > Customizabi
              "Not saved (no SHARE partition): this session only");
 }
 
-static void led_change(int dir)                        /* Settings > Customizability: next (+1) / previous (-1) joystick LED colour, apply now, store */
-{
-#if !defined(RGOS_EVDEV_PAD)
-    tz_sync();
-    led_color = (led_color + dir + NLEDS) % NLEDS;
-    pad_leds_on();
-    snprintf(status_msg, sizeof status_msg, cfg_write(tz_user ? tz_cur : NULL) == 0 ? "Saved" :
-             "Not saved (no SHARE partition): this session only");
-#else
-    (void)dir;                                         /* no LED driver on the evdev devices */
-#endif
-}
-
 static void home_changed(void)                        /* Settings > Customizability > Home layout: apply and store */
 {
     tz_sync();
@@ -3678,7 +3616,7 @@ static unsigned long pay_hex(const unsigned char *p)
 
 static int payload_load(void)
 {
-    if (!access("/tmp/payload.ok", F_OK)) return 0;      /* already unpacked */
+    if (!pay_cores_ok && !access("/tmp/payload.ok", F_OK)) return 0;   /* already unpacked (a core preinstall pass re-reads it to stream the cores) */
     char disk[32], dev[48];
     uint64_t off = 0;
     if (payload_locate(disk, sizeof disk, &off)) {
@@ -3773,7 +3711,6 @@ static void cores_preinstall(void)
     cores_pre_done = 1;                                  /* one try per launcher start */
     snprintf(mark, sizeof mark, "%s/.preinstalled", cores_dir);
     if (!access(mark, F_OK)) return;
-    if (!access("/tmp/payload.ok", F_OK)) return;        /* payload already unpacked this boot: done on the next one */
     core_make_dirs();
     snprintf(dir, sizeof dir, "%s/install", cores_dir);
     pay_cores_ok = 1; pay_show = 1; pay_cores_failed = 0; splash_prog = 0;
@@ -4069,6 +4006,10 @@ static int launch_game(int s, const char *rom)
     static const char *const dirs[] = {"/share/saves", "/share/states", "/share/bios", "/share/screenshots", 0};
     char path[256], core[200];
     core_path(SYSTEMS[s].core, core, sizeof core);
+    if (access(core, R_OK) && share_mounted) {
+        cores_pre_done = 0;                               /* core missing: retry the preinstall now (it is a no-op once .preinstalled exists) */
+        cores_preinstall();
+    }
     glog("launch: system '%s', rom '%s', core %s", SYSTEMS[s].dir, rom, core);
     if (payload_load() < 0) {                             /* first start: unpack RetroArch from the SD card */
         glog("launch failed: payload: %s (errno %d: %s)", status_msg, errno, strerror(errno));
@@ -4334,14 +4275,12 @@ int main(void)
     present(1);
     stage("splash written to fb0 (%s)", fb_note);
     pad_power_on();                                       /* before the pad UARTs are opened */
-    pad_leds_on();
     for (long t0 = now_ms(), el; (el = now_ms() - t0) < 5000;) {   /* the bar fills while the pads settle */
         splash_prog = (float)el / 5000.0f;
         draw_ui(SC_SPLASH, 0);
         present(0);
         usleep(40 * 1000);
     }
-    pad_leds_on();                                        /* again once the start-up flashes are over */
 
     long last_try = -100000, last_draw = -100000, last_log = 0, last_full = 0, last_frame = 0;
     int screen = SC_HOME, sel = 0, dirty = 1, raw_dirty = 0;
@@ -4350,7 +4289,6 @@ int main(void)
 
     for (;;) {
         long t = now_ms();
-        if (led_dirty) { led_dirty = 0; pad_leds_on(); }  /* a saved LED colour was just loaded from SHARE */
         if (t - last_try >= 2000) {                       /* ports and devices may show up late */
             port_scan();
             ev_scan();
@@ -4650,8 +4588,6 @@ int main(void)
                 else if (cust_sel == 0 && (k == K_A || k == K_RIGHT)) theme_change(1);
                 else if (cust_sel == 0 && k == K_LEFT) theme_change(-1);
                 else if (cust_sel == 1 && k == K_A) { status_msg[0] = 0; screen = SC_HOMELAYOUT; }
-                else if (cust_sel == 2 && (k == K_A || k == K_RIGHT)) led_change(1);
-                else if (cust_sel == 2 && k == K_LEFT) led_change(-1);
                 else if (k == K_B) { status_msg[0] = 0; screen = SC_SETTINGS; }
             } else if (screen == SC_HOMELAYOUT) {
                 if (k == K_UP) hl_sel = (hl_sel + NHL - 1) % NHL;
