@@ -898,6 +898,7 @@ static const struct sysdef SYSTEMS[] = {
     {"PC Engine", "pce", "mednafen_pce_fast_libretro.so", ".pce .cue .ccd .chd .iso .img .bin", "1.3333"},
     {"PICO-8", "pico8", "fake08_libretro.so", ".p8 .png", "1.0"},
     {"PlayStation", "psx", "pcsx_rearmed_libretro.so", ".cue .chd .pbp .iso .bin .img .mdf .toc .cbn .ccd .m3u .exe", "1.3333"},
+    {"Sega Dreamcast", "dreamcast", "flycast_libretro.so", ".gdi .cdi .chd .cue .m3u", "1.3333"},
 };
 #define NSYS ((int)(sizeof SYSTEMS / sizeof SYSTEMS[0]))
 #define SHARE_MNT "/share"
@@ -2146,6 +2147,7 @@ static const struct coredef CORES[] = {
     {"mednafen_pce_fast_libretro.so", "Beetle PCE Fast (PC Engine)"},
     {"fake08_libretro.so", "FAKE-08 (PICO-8)"},
     {"pcsx_rearmed_libretro.so", "PCSX-ReARMed (PlayStation)"},
+    {"flycast_libretro.so", "Flycast (Sega Dreamcast)"},
 };
 #define NCORES ((int)(sizeof CORES / sizeof CORES[0]))
 static const char *cores_dir = SHARE_MNT "/cores";        /* test hook */
