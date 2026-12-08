@@ -3434,6 +3434,34 @@ static void mapper_capture_axis(int dev, int code, int value)
 #endif
 
 /* ---- evdev fallback: any /dev/input/event* gamepad/keys (USB pad, gpio keys, ...) ---- */
+#if defined(RGOS_EVDEV_PAD)
+static int evdev_keybit(const unsigned long *bits, int code)
+{
+    return code >= 0 && code <= KEY_MAX &&
+           (bits[code / (8 * sizeof(unsigned long))] & (1UL << (code % (8 * sizeof(unsigned long)))));
+}
+static int evdev_absbit(const unsigned long *bits, int code)
+{
+    return code >= 0 && code <= ABS_MAX &&
+           (bits[code / (8 * sizeof(unsigned long))] & (1UL << (code % (8 * sizeof(unsigned long)))));
+}
+
+static int evdev_is_pad_caps(const char *name, const unsigned long *keys, const unsigned long *absbits)
+{
+    int codes[] = {BTN_GAMEPAD, BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
+                   BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT};
+    for (size_t k = 0; k < sizeof codes / sizeof codes[0]; k++)
+        if (evdev_keybit(keys, codes[k])) return 1;
+    if (evdev_absbit(absbits, ABS_HAT0X) && evdev_absbit(absbits, ABS_HAT0Y)) return 1;
+
+    /* A few device trees publish the D-pad as KEY_* on a gpio-keys node. Do not
+     * classify an ordinary USB keyboard as a gamepad just because it has arrows. */
+    int arrows[] = {KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT}, n = 0;
+    for (size_t k = 0; k < sizeof arrows / sizeof arrows[0]; k++) n += evdev_keybit(keys, arrows[k]);
+    return n >= 2 && name && (strstr(name, "gpio") || strstr(name, "keypad") ||
+                              strstr(name, "gamepad") || strstr(name, "joystick"));
+}
+#endif
 static int ev_min[MAX_EV][2], ev_max[MAX_EV][2], ev_dir[MAX_EV][2];
 static void ev_scan(void)
 {
@@ -3449,13 +3477,14 @@ static void ev_scan(void)
         ev_is_pad[i] = 0;
 #if defined(RGOS_EVDEV_PAD)
         {
-            unsigned long bits[(KEY_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))];
-            memset(bits, 0, sizeof bits);
-            if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0) {
-                int codes[] = {BTN_GAMEPAD, BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR};
-                for (size_t k = 0; k < sizeof codes / sizeof codes[0]; k++)
-                    if (bits[codes[k] / (8 * sizeof(unsigned long))] & (1UL << (codes[k] % (8 * sizeof(unsigned long))))) ev_is_pad[i] = 1;
-            }
+            unsigned long keys[(KEY_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))];
+            unsigned long absbits[(ABS_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))];
+            memset(keys, 0, sizeof keys);
+            memset(absbits, 0, sizeof absbits);
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+            ioctl(fd, EVIOCGBIT(EV_ABS, sizeof absbits), absbits);
+            ev_is_pad[i] = evdev_is_pad_caps(ev_name[i], keys, absbits);
+            if (ev_is_pad[i]) glog("input: recognised controller source '%s' (including D-pad-only devices)", ev_name[i]);
         }
 #endif
         for (int a = 0; a < 2; a++) {
