@@ -3040,6 +3040,29 @@ static void pad_power_on(void)
     usleep(100 * 1000);
 }
 
+/* Smart Pro joystick LEDs: after its start-up flashes the LED driver goes dark unless something sets a
+ * steady effect, so write one (solid white, full brightness, never ending). Plain sysfs writes; files
+ * that do not exist (driver not loaded, other devices) are skipped silently. Unverified on hardware:
+ * the led_anim names and effect number follow the stock TG5040 firmware. */
+#if !defined(RGOS_EVDEV_PAD)
+#define LED_DIR "/sys/class/led_anim/"
+static void pad_leds_on(void)
+{
+    static const char *const grp[] = {"l", "r", "m", "lr"};
+    char path[96];
+    sysfs_put(LED_DIR "max_scale", "255");
+    sysfs_put(LED_DIR "effect_enable", "1");
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof path, LED_DIR "effect_rgb_hex_%s", grp[i]); sysfs_put(path, "FFFFFF");
+        snprintf(path, sizeof path, LED_DIR "effect_cycles_%s", grp[i]);  sysfs_put(path, "-1");
+        snprintf(path, sizeof path, LED_DIR "effect_duration_%s", grp[i]); sysfs_put(path, "1000");
+        snprintf(path, sizeof path, LED_DIR "effect_%s", grp[i]);         sysfs_put(path, "4");   /* 4 = static */
+    }
+}
+#else
+static void pad_leds_on(void) { }
+#endif
+
 /* ---- boot-time overrides from the kernel command line (rgos.<key>=<value>) ----
  * Device guesses that could not be checked on hardware can be fixed without touching the code:
  * rebuild with CMDLINE="... rgos.padl=ttyAS5 rgos.padr=ttyAS7 rgos.rot=270". */
@@ -4272,12 +4295,14 @@ int main(void)
     present(1);
     stage("splash written to fb0 (%s)", fb_note);
     pad_power_on();                                       /* before the pad UARTs are opened */
+    pad_leds_on();
     for (long t0 = now_ms(), el; (el = now_ms() - t0) < 5000;) {   /* the bar fills while the pads settle */
         splash_prog = (float)el / 5000.0f;
         draw_ui(SC_SPLASH, 0);
         present(0);
         usleep(40 * 1000);
     }
+    pad_leds_on();                                        /* again once the start-up flashes are over */
 
     long last_try = -100000, last_draw = -100000, last_log = 0, last_full = 0, last_frame = 0;
     int screen = SC_HOME, sel = 0, dirty = 1, raw_dirty = 0;
