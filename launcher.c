@@ -80,6 +80,29 @@ static const struct { int bit; int key; } PADR_MAP[] = {
 };
 #define MAP_N(m) ((int)(sizeof(m) / sizeof((m)[0])))
 
+/* User-calibrated physical controls, ordered like PADBTN below.  H700 stores evdev key
+ * codes; the original Smart Pro stores (UART side, bit).  Defaults preserve known layouts. */
+static int evmap[14] = {BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
+                        BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START,
+                        BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT};
+static int ev_axis_map[4] = {ABS_X, ABS_Y, ABS_RX, ABS_RY};
+static int ev_axis_sign[4] = {1, 1, 1, 1};
+static int uart_role_map[14] = {3,3,3,3,2,3,2,3,3,3,2,2,2,2};
+static int uart_bit_map[14] = {5,4,2,3,0,0,1,1,6,7,2,5,3,4};
+static int mapper_done, mapper_active, mapper_step;
+static char mapper_text[128];
+static const char *const mapper_labels[18] = {"B button","A button","X button","Y button",
+    "L1 shoulder","R1 shoulder","L2 trigger","R2 trigger","Select","Start",
+    "D-pad Up","D-pad Down","D-pad Left","D-pad Right",
+    "Move LEFT stick LEFT","Move LEFT stick UP","Move RIGHT stick LEFT","Move RIGHT stick UP"};
+#if defined(RGOS_EVDEV_PAD)
+#define MAPPER_STEPS 18
+#else
+#define MAPPER_STEPS 14
+#endif
+static void input_mapper_start(void);
+static void mapper_capture_uart(int role, unsigned char edge);
+
 /* ---- key queue + parsers (no hardware access, testable on the host) ---- */
 static int kq[64], kq_r, kq_w;
 
@@ -251,6 +274,11 @@ static int ev_is_pad[MAX_EV];
 static int uin_fd = -1;
 static char ev_name[MAX_EV][40];
 static unsigned long ev_cnt[MAX_EV];
+static int ev_abs_min[MAX_EV][ABS_CNT], ev_abs_max[MAX_EV][ABS_CNT], ev_abs_valid[MAX_EV][ABS_CNT];
+
+#ifdef RGOS_SELFTEST
+static void mapper_capture_uart(int role, unsigned char edge) { (void)role; (void)edge; }
+#endif
 
 /* Feed one byte from a pad MCU. A frame is any 8 consecutive bytes that start with
  * 0xFF and end with 0xFE; the window slides one byte at a time so we re-sync by
@@ -265,10 +293,13 @@ static void pad_feed(struct port *p, unsigned char c)
 
     unsigned char now = p->win[PAD_BTN], edge = now & (unsigned char)~p->prev;
     p->prev = now;
-    if (p->role == R_PADL) {
-        for (int i = 0; i < MAP_N(PADL_MAP); i++) if (edge & (1u << PADL_MAP[i].bit)) kpush(PADL_MAP[i].key);
-    } else {
-        for (int i = 0; i < MAP_N(PADR_MAP); i++) if (edge & (1u << PADR_MAP[i].bit)) kpush(PADR_MAP[i].key);
+    if (mapper_active) mapper_capture_uart(p->role, edge);
+    else {
+        for (int i = 0; i < 14; i++) if (uart_role_map[i] == p->role && (edge & (1u << uart_bit_map[i]))) {
+            if (i == 1 || i == 9) kpush(K_A); else if (i == 0) kpush(K_B); else if (i == 2) kpush(K_FAV);
+            else if (i == 10) kpush(K_UP); else if (i == 11) kpush(K_DOWN);
+            else if (i == 12) kpush(K_LEFT); else if (i == 13) kpush(K_RIGHT);
+        }
     }
     if (stick_fmt != SF_OFF) {
         int x = axis_norm(&p->ax[0], axis_raw(p->win, stick_fmt, 0));
@@ -1376,7 +1407,7 @@ static int tz_index(void)                              /* table entry in effect,
 /* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, homecols=, homehide=, homeorder= (the last four only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
-    char tmp[160], dst[160], b[400];
+    char tmp[160], dst[160], b[1024];
     if (!share_mounted) return -1;
     mkdir(cfg_dir, 0777);
     snprintf(dst, sizeof dst, "%s/rgos.cfg", cfg_dir);
@@ -1398,6 +1429,13 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
             n += snprintf(b + n, sizeof b - (size_t)n, "\n");
         }
     }
+    n += snprintf(b + n, sizeof b - (size_t)n, "inputmapped=%d\nevmap=", mapper_done);
+    for (int i = 0; i < 14; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%s%d", i ? "," : "", evmap[i]);
+    n += snprintf(b + n, sizeof b - (size_t)n, "\nevaxes=");
+    for (int i = 0; i < 4; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%s%d:%d", i ? "," : "", ev_axis_map[i], ev_axis_sign[i]);
+    n += snprintf(b + n, sizeof b - (size_t)n, "\nuartmap=");
+    for (int i = 0; i < 14; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%s%d:%d", i ? "," : "", uart_role_map[i], uart_bit_map[i]);
+    n += snprintf(b + n, sizeof b - (size_t)n, "\n");
     int ok = write(fd, b, (size_t)n) == n && fsync(fd) == 0;
     close(fd);
     if (!ok || rename(tmp, dst)) { unlink(tmp); return -1; }   /* write + rename: never a half-written file */
@@ -1440,6 +1478,20 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
             if (v >= BRIGHT_STEP && v <= 100) { bright = v; bl_apply(); }   /* restore the saved level at boot */
         }
         else if (!strncmp(line, "zone=", 5) && strlen(line + 5) < sizeof tz_zone) strcpy(tz_zone, line + 5);
+        else if (!strncmp(line, "inputmapped=", 12)) mapper_done = line[12] == '1';
+        else if (!strncmp(line, "evmap=", 6)) {
+            char tmp[256]; snprintf(tmp, sizeof tmp, "%s", line + 6); int vals[14], n = 0; char *save = NULL;
+            for (char *t = strtok_r(tmp, ",", &save); t && n < 14; t = strtok_r(NULL, ",", &save)) vals[n++] = atoi(t);
+            if (n == 14) for (int i = 0; i < 14; i++) if (vals[i] > 0 && vals[i] <= KEY_MAX) evmap[i] = vals[i];
+        } else if (!strncmp(line, "evaxes=", 7)) {
+            char tmp[128]; snprintf(tmp, sizeof tmp, "%s", line + 7); int codes[4], signs[4], n = 0; char *save = NULL;
+            for (char *t = strtok_r(tmp, ",", &save); t && n < 4; t = strtok_r(NULL, ",", &save)) { int c, sg; if (sscanf(t, "%d:%d", &c, &sg) != 2 || c < 0 || c >= ABS_CNT || (sg != 1 && sg != -1)) break; codes[n] = c; signs[n++] = sg; }
+            if (n == 4) for (int i = 0; i < 4; i++) { ev_axis_map[i] = codes[i]; ev_axis_sign[i] = signs[i]; }
+        } else if (!strncmp(line, "uartmap=", 8)) {
+            char tmp[256]; snprintf(tmp, sizeof tmp, "%s", line + 8); int roles[14], bits[14], n = 0; char *save = NULL;
+            for (char *t = strtok_r(tmp, ",", &save); t && n < 14; t = strtok_r(NULL, ",", &save)) { int r, b; if (sscanf(t, "%d:%d", &r, &b) != 2 || (r != R_PADL && r != R_PADR) || b < 0 || b > 7) break; roles[n] = r; bits[n++] = b; }
+            if (n == 14) for (int i = 0; i < 14; i++) { uart_role_map[i] = roles[i]; uart_bit_map[i] = bits[i]; }
+        }
     }
     fclose(f);
     home_rebuild();
@@ -1579,6 +1631,7 @@ static void set_row(int i, struct row *r)
 static void ctl_row(int i, struct row *r)
 {
     if (i == 2) { snprintf(r->label, sizeof r->label, "Recalibrate sticks"); return; }
+    if (i == 3) { snprintf(r->label, sizeof r->label, "Map controller buttons"); r->kind = RK_CHEV; return; }
     snprintf(r->label, sizeof r->label, "Flip %s axis", i == 0 ? "X" : "Y");
     r->kind = RK_SWITCH;
     r->on = i == 0 ? flip_x : flip_y;
@@ -2174,7 +2227,7 @@ static void core_make_dirs(void)
 #define NCUST 2
 #define NHL (NBTN + 2)
 #define NGEN 3
-#define NCTL 3
+#define NCTL 4
 
 /* how deep a screen is: moving to a deeper one slides in from the right, back to a shallower one from the left */
 static const int SC_DEPTH[] = {[SC_HOME] = 0, [SC_GAMES] = 1, [SC_SETTINGS] = 1, [SC_ROMS] = 2, [SC_SPLASH] = 0,
@@ -2395,6 +2448,7 @@ static void draw_battery(void)
 static void draw_ui(int screen, int sel)
 {
     battery_poll();
+    if (mapper_active) { draw_msg(mapper_text); return; }
     GX = 0; CL0 = 0; CL1 = 1 << 20;
     draw_bg();
     if (screen != SC_SPLASH) {
@@ -2844,9 +2898,30 @@ static int run_list_tests(const char *dir)
     return bad;
 }
 
+static int run_inputmap_tests(const char *dir)
+{
+    int bad = 0;
+    char path[256];
+    cfg_dir = dir; share_mounted = 1;
+    mkdir(dir, 0777);
+    mapper_done = 1; evmap[0] = BTN_EAST; ev_axis_map[0] = ABS_Y; ev_axis_sign[0] = -1;
+    uart_role_map[0] = R_PADL; uart_bit_map[0] = 6;
+    bad += check(cfg_write(NULL) == 0, "input mapper: saved config");
+    mapper_done = 0; evmap[0] = BTN_SOUTH; ev_axis_map[0] = ABS_X; ev_axis_sign[0] = 1;
+    uart_role_map[0] = R_PADR; uart_bit_map[0] = 5;
+    tz_loaded = 0; tz_load();
+    bad += check(mapper_done == 1, "input mapper: first-boot completion survives reboot");
+    bad += check(evmap[0] == BTN_EAST, "input mapper: evdev button code survives reload");
+    bad += check(ev_axis_map[0] == ABS_Y && ev_axis_sign[0] == -1, "input mapper: stick axis and polarity survive reload");
+    bad += check(uart_role_map[0] == R_PADL && uart_bit_map[0] == 6, "input mapper: UART side and bit survive reload");
+    snprintf(path, sizeof path, "%s/rgos.cfg", dir); unlink(path);
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "input")) return run_input_tests() ? 1 : 0;
+    if (argc > 2 && !strcmp(argv[1], "inputmap")) return run_inputmap_tests(argv[2]) ? 1 : 0;
     if (argc > 2 && !strcmp(argv[1], "lists")) return run_list_tests(argv[2]) ? 1 : 0;
     if (argc > 2 && !strcmp(argv[1], "cores")) return run_core_tests(argv[2]) ? 1 : 0;
     if (argc > 2 && !strcmp(argv[1], "wifi")) return run_wifi_tests(argv[2]) ? 1 : 0;
@@ -3279,9 +3354,87 @@ static void uart_log(void)
         }
 }
 
+/* The first-boot wizard captures each physical control in order.  Stick axes are discovered
+ * from EVIOCGABS (H700) or calibrated by the existing UART range learner (Smart Pro). */
+static void mapper_show_step(void)
+{
+    if (mapper_step < MAPPER_STEPS) snprintf(mapper_text, sizeof mapper_text, "INPUT %d/%d: %s", mapper_step + 1, MAPPER_STEPS, mapper_labels[mapper_step]);
+    else snprintf(mapper_text, sizeof mapper_text, "INPUT SETUP COMPLETE - SAVING");
+    draw_msg(mapper_text); present(1);
+}
+static void mapper_advance(void)
+{
+    mapper_step++;
+    if (mapper_step >= MAPPER_STEPS) {
+        mapper_done = 1;
+        mapper_active = 0;
+        int saved = cfg_write(tz_user ? tz_cur : NULL) == 0;
+        snprintf(status_msg, sizeof status_msg, saved ? "Controller mapping saved" : "Mapping not saved: SHARE unavailable");
+        mapper_text[0] = 0;
+        glog("input mapper: completed %d controls; save=%d", MAPPER_STEPS, saved);
+        draw_msg(saved ? "Controller mapping saved" : "Mapping not saved - SHARE unavailable"); present(1);
+        return;
+    }
+    mapper_show_step();
+}
+static void input_mapper_start(void)
+{
+    mapper_active = 1; mapper_step = 0;
+    status_msg[0] = 0;
+    glog("input mapper: started for %s", DEV_NAME);
+    mapper_show_step();
+}
+static int mapper_input_ready(void)
+{
+#if defined(RGOS_EVDEV_PAD)
+    for (int i = 0; i < MAX_EV; i++) if (ev_fd[i] > 0 && ev_is_pad[i]) return 1;
+#else
+    for (int i = 0; i < nports; i++) if (ports[i].fd >= 0 &&
+        (ports[i].role == R_PADL || ports[i].role == R_PADR) && ports[i].frames > 0) return 1;
+#endif
+    return 0;
+}
+static int mapper_seen_evcode(int code)
+{
+    for (int i = 0; i < mapper_step; i++) if (evmap[i] == code) return 1;
+    return 0;
+}
+static void mapper_capture_evdev(int code)
+{
+    if (!mapper_active || mapper_step >= 14 || code <= 0 || code > KEY_MAX || mapper_seen_evcode(code)) return;
+    evmap[mapper_step] = code;
+    glog("input mapper: %s -> evdev key 0x%x", mapper_labels[mapper_step], code);
+    mapper_advance();
+}
+static void mapper_capture_uart(int role, unsigned char edge)
+{
+    if (!mapper_active || mapper_step >= MAPPER_STEPS || mapper_step >= 14 || !edge) return;
+    for (int bit = 0; bit < 8; bit++) if (edge & (1u << bit)) {
+        int duplicate = 0;
+        for (int i = 0; i < mapper_step; i++) if (uart_role_map[i] == role && uart_bit_map[i] == bit) duplicate = 1;
+        if (duplicate) continue;
+        uart_role_map[mapper_step] = role; uart_bit_map[mapper_step] = bit;
+        glog("input mapper: %s -> %s bit %d", mapper_labels[mapper_step], role == R_PADL ? "left UART" : "right UART", bit);
+        mapper_advance();
+        return;
+    }
+}
+#if defined(RGOS_EVDEV_PAD)
+static void mapper_capture_axis(int dev, int code, int value)
+{
+    if (!mapper_active || mapper_step < 14 || mapper_step >= MAPPER_STEPS || code < 0 || code >= ABS_CNT || !ev_abs_valid[dev][code]) return;
+    int ax = mapper_step - 14, lo = ev_abs_min[dev][code], hi = ev_abs_max[dev][code];
+    int mid = lo + (hi - lo) / 2;
+    if (abs(value - mid) < (hi - lo) / 4) return;
+    for (int i = 0; i < ax; i++) if (ev_axis_map[i] == code) return;
+    ev_axis_map[ax] = code; ev_axis_sign[ax] = value < mid ? 1 : -1;
+    glog("input mapper: %s -> ABS %d (%d..%d)", mapper_labels[mapper_step], code, lo, hi);
+    mapper_advance();
+}
+#endif
+
 /* ---- evdev fallback: any /dev/input/event* gamepad/keys (USB pad, gpio keys, ...) ---- */
 static int ev_min[MAX_EV][2], ev_max[MAX_EV][2], ev_dir[MAX_EV][2];
-static int ev_abs_min[MAX_EV][ABS_CNT], ev_abs_max[MAX_EV][ABS_CNT], ev_abs_valid[MAX_EV][ABS_CNT];   /* ABS_X / ABS_Y state */
 static void ev_scan(void)
 {
     char path[32];
@@ -3327,6 +3480,18 @@ static void ev_scan(void)
 
 static void ev_key(int code)
 {
+#if defined(RGOS_EVDEV_PAD)
+    for (int i = 0; i < 14; i++) if (evmap[i] == code) {
+        if (i == 1 || i == 9) kpush(K_A);
+        else if (i == 0) kpush(K_B);
+        else if (i == 2) kpush(K_FAV);
+        else if (i == 10) kpush(K_UP);
+        else if (i == 11) kpush(K_DOWN);
+        else if (i == 12) kpush(K_LEFT);
+        else if (i == 13) kpush(K_RIGHT);
+        return;
+    }
+#endif
     switch (code) {
     case KEY_UP: case BTN_DPAD_UP: kpush(K_UP); break;
     case KEY_DOWN: case BTN_DPAD_DOWN: kpush(K_DOWN); break;
@@ -3338,9 +3503,11 @@ static void ev_key(int code)
     }
 }
 
-static void ev_abs_dir(int i, int axis, int value)      /* stick: 25%/75% thresholds, press edges only */
+static void ev_abs_dir(int i, int axis, int code, int value)      /* stick: 25%/75% thresholds, press edges only */
 {
-    int lo = ev_min[i][axis], hi = ev_max[i][axis], span = hi - lo;
+    int lo = ev_abs_valid[i][code] ? ev_abs_min[i][code] : ev_min[i][axis];
+    int hi = ev_abs_valid[i][code] ? ev_abs_max[i][code] : ev_max[i][axis], span = hi - lo;
+    if (ev_axis_sign[axis] < 0) value = lo + hi - value;
     int d = value < lo + span / 4 ? -1 : value > hi - span / 4 ? 1 : 0;
     if (d && d != ev_dir[i][axis]) {
         if (axis == 0) kpush(d < 0 ? K_LEFT : K_RIGHT);
@@ -3373,12 +3540,31 @@ static void ev_pump(int i)
                 continue;
             }
 #endif
+            if (mapper_active && ev_is_pad[i] && e[k].type == EV_KEY && e[k].value == 1) {
+                mapper_capture_evdev(e[k].code);
+                continue;
+            }
+#if defined(RGOS_EVDEV_PAD)
+            if (mapper_active && ev_is_pad[i] && e[k].type == EV_ABS) {
+                int step = mapper_step, c = e[k].code, v = e[k].value;
+                if ((step == 10 && c == ABS_HAT0Y && v < 0) ||
+                    (step == 11 && c == ABS_HAT0Y && v > 0) ||
+                    (step == 12 && c == ABS_HAT0X && v < 0) ||
+                    (step == 13 && c == ABS_HAT0X && v > 0)) {
+                    glog("input mapper: %s -> hat axis %d", mapper_labels[step], c);
+                    mapper_advance();
+                } else mapper_capture_axis(i, c, v);
+                continue;
+            }
+#endif
+            if (mapper_active) continue;
             if (ev_is_pad[i]) uin_ev_passthrough(i, &e[k]);
             if (e[k].type == EV_KEY && e[k].value == 1) { ev_total++; ev_lastcode = e[k].code; ev_key(e[k].code); }
             else if (e[k].type == EV_ABS) {
                 if (e[k].code == ABS_HAT0X && e[k].value) { ev_total++; kpush(e[k].value < 0 ? K_LEFT : K_RIGHT); }
                 else if (e[k].code == ABS_HAT0Y && e[k].value) { ev_total++; kpush(e[k].value < 0 ? K_UP : K_DOWN); }
-                else if (e[k].code == ABS_X || e[k].code == ABS_Y) ev_abs_dir(i, e[k].code, e[k].value);
+                else if (e[k].code == ev_axis_map[0] || e[k].code == ev_axis_map[1])
+                    ev_abs_dir(i, e[k].code == ev_axis_map[0] ? 0 : 1, e[k].code, e[k].value);
             }
         }
     }
@@ -3520,6 +3706,7 @@ static void ctl_toggle(int i)                          /* Settings > Controller:
         snprintf(status_msg, sizeof status_msg, "Recalibrating: let go of the sticks");
         return;
     }
+    if (i == 3) { input_mapper_start(); return; }
     tz_sync();                                         /* never overwrite a saved zone we have not read yet */
     if (i == 0) flip_x = !flip_x; else flip_y = !flip_y;
     snprintf(status_msg, sizeof status_msg, cfg_write(tz_user ? tz_cur : NULL) == 0 ? "Saved" :
@@ -3844,17 +4031,13 @@ static void uin_ev_passthrough(int dev, const struct input_event *e)
     if (uin_fd < 0 || !e) return;
     if (e->type == EV_KEY) {
         if (e->value == 2) return;                       /* auto-repeat */
-        int b = 0;
-        switch (e->code) {
-        case BTN_SOUTH: case BTN_EAST: case BTN_NORTH: case BTN_WEST:
-        case BTN_TL: case BTN_TR: case BTN_TL2: case BTN_TR2: case BTN_SELECT: case BTN_START:
-            b = e->code; break;
-        case BTN_DPAD_UP: case KEY_UP: b = BTN_DPAD_UP; break;
-        case BTN_DPAD_DOWN: case KEY_DOWN: b = BTN_DPAD_DOWN; break;
-        case BTN_DPAD_LEFT: case KEY_LEFT: b = BTN_DPAD_LEFT; break;
-        case BTN_DPAD_RIGHT: case KEY_RIGHT: b = BTN_DPAD_RIGHT; break;
+        int mapped = -1;
+        for (int mi = 0; mi < NPADBTN; mi++) if (evmap[mi] == e->code) { mapped = mi; break; }
+        if (mapped < 0) {
+            if (e->code == KEY_UP) mapped = 10; else if (e->code == KEY_DOWN) mapped = 11;
+            else if (e->code == KEY_LEFT) mapped = 12; else if (e->code == KEY_RIGHT) mapped = 13;
         }
-        if (b) evpad_btn(b, 0, e->value != 0);
+        if (mapped >= 0) evpad_btn(PADBTN[mapped].code, 0, e->value != 0);
         else if (e->code <= KEY_MAX && !(evpad_seen[e->code >> 3] & (1u << (e->code & 7)))) {
             evpad_seen[e->code >> 3] |= (unsigned char)(1u << (e->code & 7));
             glog("input: '%s' button 0x%x is not mapped to the RG OS pad (ignored)", ev_name[dev], e->code);
@@ -3862,14 +4045,15 @@ static void uin_ev_passthrough(int dev, const struct input_event *e)
     } else if (e->type == EV_ABS) {
         int c = e->code, v = e->value;
         int zstick = !ev_abs_valid[dev][ABS_RX] && ev_abs_valid[dev][ABS_Z] && ev_abs_valid[dev][ABS_RZ];
-        if (c == ABS_HAT0X) { evpad_btn(BTN_DPAD_LEFT, 1, v < 0); evpad_btn(BTN_DPAD_RIGHT, 1, v > 0); }
-        else if (c == ABS_HAT0Y) { evpad_btn(BTN_DPAD_UP, 1, v < 0); evpad_btn(BTN_DPAD_DOWN, 1, v > 0); }
-        else if (c == ABS_X) evpad_axis(0, evpad_scale(dev, c, v));
-        else if (c == ABS_Y) evpad_axis(1, evpad_scale(dev, c, v));
-        else if (c == ABS_RX || (zstick && c == ABS_Z)) evpad_axis(2, evpad_scale(dev, c, v));
-        else if (c == ABS_RY || (zstick && c == ABS_RZ)) evpad_axis(3, evpad_scale(dev, c, v));
+        if (c == ABS_HAT0X) { evpad_btn(PADBTN[12].code, 1, v < 0); evpad_btn(PADBTN[13].code, 1, v > 0); }
+        else if (c == ABS_HAT0Y) { evpad_btn(PADBTN[10].code, 1, v < 0); evpad_btn(PADBTN[11].code, 1, v > 0); }
+        else if (c == ev_axis_map[0]) evpad_axis(0, evpad_scale(dev, c, v) * ev_axis_sign[0]);
+        else if (c == ev_axis_map[1]) evpad_axis(1, evpad_scale(dev, c, v) * ev_axis_sign[1]);
+        else if (c == ev_axis_map[2] || (zstick && c == ABS_Z && ev_axis_map[2] == ABS_Z)) evpad_axis(2, evpad_scale(dev, c, v) * ev_axis_sign[2]);
+        else if (c == ev_axis_map[3] || (zstick && c == ABS_RZ && ev_axis_map[3] == ABS_RZ)) evpad_axis(3, evpad_scale(dev, c, v) * ev_axis_sign[3]);
         else if (c == ABS_Z || c == ABS_BRAKE || c == ABS_RZ || c == ABS_GAS) {   /* analog triggers -> L2 / R2 */
             int right = c == ABS_RZ || c == ABS_GAS;
+            if (c == ev_axis_map[2] || c == ev_axis_map[3]) return;
             if (ev_abs_valid[dev][c])
                 evpad_btn(right ? BTN_TR2 : BTN_TL2, 1, v > ev_abs_min[dev][c] + (ev_abs_max[dev][c] - ev_abs_min[dev][c]) / 2);
         }
@@ -3906,7 +4090,7 @@ static void uin_sync(void)
     unsigned now = 0;
     for (int i = 0; i < NPADBTN; i++)
         for (int k = 0; k < nports; k++)
-            if (ports[k].fd >= 0 && ports[k].role == PADBTN[i].role && (ports[k].prev & (1u << PADBTN[i].bit)))
+            if (ports[k].fd >= 0 && ports[k].role == uart_role_map[i] && (ports[k].prev & (1u << uart_bit_map[i])))
                 now |= 1u << i;
     int av[NPADAX] = {0}, axchg = 0;
     if (stick_fmt != SF_OFF)
@@ -4292,6 +4476,7 @@ int main(void)
             port_scan();
             ev_scan();
             if (!tz_loaded && tz_tries < 30 && game_pid <= 0) { tz_tries++; tz_sync(); }
+            if (share_mounted && tz_loaded && !mapper_done && !mapper_active && game_pid <= 0 && mapper_input_ready()) input_mapper_start();
             if (!cores_pre_done && share_mounted && game_pid <= 0) { cores_preinstall(); dirty = 1; }
             last_try = t;
         }
