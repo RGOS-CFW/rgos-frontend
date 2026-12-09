@@ -281,7 +281,7 @@ static int ev_is_pad[MAX_EV];
 static int uin_fd = -1;
 static char ev_name[MAX_EV][40];
 static unsigned long ev_cnt[MAX_EV];
-static int ev_abs_min[MAX_EV][ABS_CNT], ev_abs_max[MAX_EV][ABS_CNT], ev_abs_valid[MAX_EV][ABS_CNT];
+static int ev_abs_min[MAX_EV][ABS_CNT], ev_abs_max[MAX_EV][ABS_CNT], ev_abs_center[MAX_EV][ABS_CNT], ev_abs_flat[MAX_EV][ABS_CNT], ev_abs_valid[MAX_EV][ABS_CNT];
 #if defined(RGOS_EVDEV_PAD)
 static unsigned char mapper_key_down[MAX_EV][KEY_MAX + 1];
 #endif
@@ -3460,8 +3460,9 @@ static void mapper_capture_axis(int dev, int code, int value)
 {
     if (!mapper_active || mapper_step < 14 || mapper_step >= MAPPER_STEPS || code < 0 || code >= ABS_CNT || !ev_abs_valid[dev][code]) return;
     int ax = mapper_step - 14, lo = ev_abs_min[dev][code], hi = ev_abs_max[dev][code];
-    int mid = lo + (hi - lo) / 2;
-    if (abs(value - mid) < (hi - lo) / 4) return;
+    int mid = ev_abs_center[dev][code];
+    int span = value < mid ? mid - lo : hi - mid;
+    if (span <= 0 || abs(value - mid) < span / 2) return;
     for (int i = 0; i < ax; i++) if (ev_axis_map[i] == code) return;
     ev_axis_map[ax] = code; ev_axis_sign[ax] = value < mid ? 1 : -1;
     mapper_wait_release = 1; mapper_wait_dev = dev;
@@ -3514,6 +3515,9 @@ static void ev_scan(void)
         if (fd < 0) continue;
         ev_fd[i] = fd;
         ev_cnt[i] = 0;
+        memset(ev_abs_valid[i], 0, sizeof ev_abs_valid[i]);
+        memset(ev_abs_center[i], 0, sizeof ev_abs_center[i]);
+        memset(ev_abs_flat[i], 0, sizeof ev_abs_flat[i]);
         ev_hat_dir[i][0] = ev_hat_dir[i][1] = 0;
         ev_dir[i][0] = ev_dir[i][1] = 0;
         if (ioctl(fd, EVIOCGNAME(sizeof ev_name[i]), ev_name[i]) < 0) snprintf(ev_name[i], sizeof ev_name[i], "?");
@@ -3543,6 +3547,12 @@ static void ev_scan(void)
             if (ioctl(fd, EVIOCGABS(a), &ai) == 0 && ai.maximum > ai.minimum) {
                 ev_abs_min[i][a] = ai.minimum;
                 ev_abs_max[i][a] = ai.maximum;
+                /* EVIOCGABS.value is the device's current resting position when
+                 * opened; flat is the kernel-reported neutral deadzone. */
+                ev_abs_center[i][a] = ai.value;
+                if (ev_abs_center[i][a] < ai.minimum || ev_abs_center[i][a] > ai.maximum)
+                    ev_abs_center[i][a] = ai.minimum + (ai.maximum - ai.minimum) / 2;
+                ev_abs_flat[i][a] = ai.flat > 0 ? ai.flat : 0;
                 ev_abs_valid[i][a] = 1;
             }
         }
@@ -3575,12 +3585,19 @@ static void ev_key(int code)
     }
 }
 
-static void ev_abs_dir(int i, int axis, int code, int value)      /* stick: 25%/75% thresholds, press edges only */
+static void ev_abs_dir(int i, int axis, int code, int value)      /* per-device calibrated stick thresholds; press edges only */
 {
     int lo = ev_abs_valid[i][code] ? ev_abs_min[i][code] : ev_min[i][axis];
-    int hi = ev_abs_valid[i][code] ? ev_abs_max[i][code] : ev_max[i][axis], span = hi - lo;
+    int hi = ev_abs_valid[i][code] ? ev_abs_max[i][code] : ev_max[i][axis];
+    int center = ev_abs_valid[i][code] ? ev_abs_center[i][code] : lo + (hi - lo) / 2;
+    int flat = ev_abs_valid[i][code] ? ev_abs_flat[i][code] : 0;
     if (ev_axis_sign[axis] < 0) value = lo + hi - value;
-    int d = value < lo + span / 4 ? -1 : value > hi - span / 4 ? 1 : 0;
+    int neg = center - lo, pos = hi - center;
+    int dz = flat;
+    int base = (neg < pos ? neg : pos) / 10; /* consistent 10% software deadzone */
+    if (dz < base) dz = base;
+    int d = value < center - dz - neg / 4 ? -1 :
+            value > center + dz + pos / 4 ? 1 : 0;
     if (d && d != ev_dir[i][axis]) {
         if (axis == 0) kpush(d < 0 ? K_LEFT : K_RIGHT);
         else kpush(d < 0 ? K_UP : K_DOWN);
@@ -4150,15 +4167,24 @@ static void evpad_axis(int ax, int v)
     if (v != evpad_ax[ax]) { evpad_ax[ax] = v; uin_emit(EV_ABS, PADAX[ax].code, v); }
 }
 
-static int evpad_scale(int dev, int code, int v)         /* device range -> -STICK_MAX..STICK_MAX, 12 % dead zone */
+static int evpad_scale(int dev, int code, int v)         /* per-device center/range + kernel flat deadzone */
 {
-    long lo = ev_abs_min[dev][code], hi = ev_abs_max[dev][code], half = (hi - lo) / 2, d = v - (lo + half);
-    if (!ev_abs_valid[dev][code] || half <= 0) return 0;
-    long m = d < 0 ? -d : d, dz = half / 8;
-    if (m <= dz) return 0;
-    long o = (m - dz) * STICK_MAX / (half - dz);
-    if (o > STICK_MAX) o = STICK_MAX;
-    return d < 0 ? -(int)o : (int)o;
+    if (!ev_abs_valid[dev][code]) return 0;
+    long lo = ev_abs_min[dev][code], hi = ev_abs_max[dev][code];
+    long center = ev_abs_center[dev][code];
+    long negative = center - lo, positive = hi - center;
+    if (negative <= 0 || positive <= 0) return 0;
+    long d = (long)v - center, side = d < 0 ? negative : positive;
+    long magnitude = d < 0 ? -d : d;
+    long dz = ev_abs_flat[dev][code];
+    long software_dz = (negative < positive ? negative : positive) / 10;
+    if (dz < software_dz) dz = software_dz;
+    if (magnitude <= dz) return 0;
+    long usable = side - dz;
+    if (usable <= 0) return 0;
+    long out = (magnitude - dz) * STICK_MAX / usable;
+    if (out > STICK_MAX) out = STICK_MAX;
+    return d < 0 ? -(int)out : (int)out;
 }
 
 static void uin_ev_passthrough(int dev, const struct input_event *e)
