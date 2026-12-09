@@ -3686,6 +3686,7 @@ static void ev_pump(int i)
                 continue;
             }
 #endif
+#if defined(RGOS_EVDEV_PAD)
             if (mapper_active && ev_is_pad[i] && e[k].type == EV_KEY) {
                 if (e[k].code <= KEY_MAX) {
                     if (e[k].value == 0) mapper_key_down[i][e[k].code] = 0;
@@ -3709,6 +3710,7 @@ static void ev_pump(int i)
                 if (e[k].value == 1) mapper_capture_evdev(i, e[k].code);
                 continue;
             }
+#endif
 #if defined(RGOS_EVDEV_PAD)
             if (mapper_active && ev_is_pad[i] && e[k].type == EV_ABS) {
                 int step = mapper_step, c = e[k].code, v = e[k].value;
