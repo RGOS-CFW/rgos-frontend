@@ -1424,42 +1424,97 @@ static int tz_index(void)                              /* table entry in effect,
     return -1;
 }
 
+/*
+ * Replace a file on SHARE without ever truncating the previous copy.
+ * Verify /share is still a mounted filesystem (not the empty mountpoint
+ * directory exposed after an unmount), write a sibling temporary file,
+ * fsync its contents, atomically rename it, then fsync the directory entry.
+ * Test hooks using a temporary cfg_dir are intentionally allowed off-SHARE.
+ */
+static int share_path_is_mounted(const char *dir)
+{
+    struct stat root_st, share_st;
+    size_t mount_len = strlen(SHARE_MNT);
+    if (strncmp(dir, SHARE_MNT, mount_len) != 0 ||
+        (dir[mount_len] != '/' && dir[mount_len] != '\0'))
+        return 1;                       /* unit-test/custom storage directory */
+    if (stat("/", &root_st) || stat(SHARE_MNT, &share_st)) return 0;
+    return root_st.st_dev != share_st.st_dev;
+}
+
+static int share_atomic_write(const char *dir, const char *name,
+                              const void *data, size_t len, mode_t mode)
+{
+    char tmp[256];
+    int dfd = -1, fd = -1, rc = -1;
+    if (!share_path_is_mounted(dir)) { errno = ENODEV; return -1; }
+    if (mkdir(dir, 0777) && errno != EEXIST) return -1;
+    dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    if (snprintf(tmp, sizeof tmp, ".%s.tmp", name) >= (int)sizeof tmp) {
+        errno = ENAMETOOLONG; goto out;
+    }
+    fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+    if (fd < 0) goto out;
+    if (fchmod(fd, mode)) goto out;
+    const unsigned char *p = data;
+    size_t left = len;
+    while (left) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto out;
+        p += n; left -= (size_t)n;
+    }
+    if (fsync(fd)) goto out;
+    if (close(fd)) { fd = -1; goto out; }
+    fd = -1;
+    if (!share_path_is_mounted(dir)) { errno = ENODEV; goto out; }
+    if (renameat(dfd, tmp, dfd, name)) goto out;
+    if (fsync(dfd)) goto out;
+    rc = 0;
+out:
+    {
+        int saved = errno;
+        if (fd >= 0) close(fd);
+        if (rc && dfd >= 0) unlinkat(dfd, tmp, 0);
+        if (dfd >= 0) close(dfd);
+        errno = saved;
+    }
+    return rc;
+}
+
 /* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, homecols=, homehide=, homeorder= (the last four only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
-    char tmp[160], dst[160], b[1024];
-    if (!share_mounted) return -1;
-    mkdir(cfg_dir, 0777);
-    snprintf(dst, sizeof dst, "%s/rgos.cfg", cfg_dir);
-    snprintf(tmp, sizeof tmp, "%s/rgos.cfg.tmp", cfg_dir);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd < 0) return -1;
+    char b[2048];
+    if (!share_mounted || !share_path_is_mounted(cfg_dir)) return -1;
     int n = z ? snprintf(b, sizeof b, "tz=%s\nzone=%s\n", z, tz_zone) : 0;
-    n += snprintf(b + n, sizeof b - (size_t)n, "flipx=%d\nflipy=%d\nclock12=%d\n", flip_x, flip_y, clock12);
-    if (bright) n += snprintf(b + n, sizeof b - (size_t)n, "brightness=%d\n", bright);
-    if (theme) n += snprintf(b + n, sizeof b - (size_t)n, "theme=%d\n", theme);
-    if (home_cols != HOME_COLS_DEF) n += snprintf(b + n, sizeof b - (size_t)n, "homecols=%d\n", home_cols);
-    if (home_hidden) n += snprintf(b + n, sizeof b - (size_t)n, "homehide=%u\n", home_hidden);
+    if (n < 0 || (size_t)n >= sizeof b) return -1;
+#define CFG_APPEND(...) do { int _k = snprintf(b + n, sizeof b - (size_t)n, __VA_ARGS__); \
+    if (_k < 0 || (size_t)_k >= sizeof b - (size_t)n) return -1; n += _k; } while (0)
+    CFG_APPEND("flipx=%d\nflipy=%d\nclock12=%d\n", flip_x, flip_y, clock12);
+    if (bright) CFG_APPEND("brightness=%d\n", bright);
+    if (theme) CFG_APPEND("theme=%d\n", theme);
+    if (home_cols != HOME_COLS_DEF) CFG_APPEND("homecols=%d\n", home_cols);
+    if (home_hidden) CFG_APPEND("homehide=%u\n", home_hidden);
     {
         int moved = 0;
         for (int i = 0; i < NBTN; i++) if (home_order[i] != i) moved = 1;
         if (moved) {
-            n += snprintf(b + n, sizeof b - (size_t)n, "homeorder=");
-            for (int i = 0; i < NBTN; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%d", home_order[i]);
-            n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+            CFG_APPEND("homeorder=");
+            for (int i = 0; i < NBTN; i++) CFG_APPEND("%d", home_order[i]);
+            CFG_APPEND("\n");
         }
     }
-    n += snprintf(b + n, sizeof b - (size_t)n, "inputmapped=%d\nevmap=", mapper_done);
-    for (int i = 0; i < 14; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%s%d", i ? "," : "", evmap[i]);
-    n += snprintf(b + n, sizeof b - (size_t)n, "\nevaxes=");
-    for (int i = 0; i < 4; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%s%d:%d", i ? "," : "", ev_axis_map[i], ev_axis_sign[i]);
-    n += snprintf(b + n, sizeof b - (size_t)n, "\nuartmap=");
-    for (int i = 0; i < 14; i++) n += snprintf(b + n, sizeof b - (size_t)n, "%s%d:%d", i ? "," : "", uart_role_map[i], uart_bit_map[i]);
-    n += snprintf(b + n, sizeof b - (size_t)n, "\n");
-    int ok = write(fd, b, (size_t)n) == n && fsync(fd) == 0;
-    close(fd);
-    if (!ok || rename(tmp, dst)) { unlink(tmp); return -1; }   /* write + rename: never a half-written file */
-    sync();                                                    /* Power off follows soon after */
+    CFG_APPEND("inputmapped=%d\nevmap=", mapper_done);
+    for (int i = 0; i < 14; i++) CFG_APPEND("%s%d", i ? "," : "", evmap[i]);
+    CFG_APPEND("\nevaxes=");
+    for (int i = 0; i < 4; i++) CFG_APPEND("%s%d:%d", i ? "," : "", ev_axis_map[i], ev_axis_sign[i]);
+    CFG_APPEND("\nuartmap=");
+    for (int i = 0; i < 14; i++) CFG_APPEND("%s%d:%d", i ? "," : "", uart_role_map[i], uart_bit_map[i]);
+    CFG_APPEND("\n");
+#undef CFG_APPEND
+    if (share_atomic_write(cfg_dir, "rgos.cfg", b, (size_t)n, 0666)) return -1;
     return 0;
 }
 
@@ -1529,18 +1584,16 @@ __attribute__((unused)) static void tz_choose(int i)        /* picker: use and s
 /* ---- favorites / history: storage and labels ---- */
 __attribute__((unused)) static int list_save(const char *file, const struct recent *a, int n)   /* 0 = stored, -1 = not */
 {
-    char tmp[160], dst[160];
-    if (!share_mounted) return -1;
-    mkdir(cfg_dir, 0777);
-    snprintf(dst, sizeof dst, "%s/%s", cfg_dir, file);
-    snprintf(tmp, sizeof tmp, "%s/%s.tmp", cfg_dir, file);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
-    for (int i = 0; i < n; i++) fprintf(f, "%s/%s\n", SYSTEMS[a[i].sys].dir, a[i].rom);
-    int ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, dst)) { unlink(tmp); return -1; }   /* write + rename: never a half-written file */
-    return 0;
+    char data[8192];
+    size_t used = 0;
+    if (!share_mounted || !share_path_is_mounted(cfg_dir)) return -1;
+    for (int i = 0; i < n; i++) {
+        int k = snprintf(data + used, sizeof data - used, "%s/%s\n",
+                         SYSTEMS[a[i].sys].dir, a[i].rom);
+        if (k < 0 || (size_t)k >= sizeof data - used) return -1;
+        used += (size_t)k;
+    }
+    return share_atomic_write(cfg_dir, file, data, used, 0666);
 }
 
 __attribute__((unused)) static int list_load(const char *file, struct recent *a, int max)
@@ -1854,14 +1907,13 @@ static void wifi_cfg_load(void)
 }
 static int wifi_cfg_save(void)
 {
-    char path[200];
-    snprintf(path, sizeof path, "%s/wifi.conf", wifi_cfg_dir);
-    mkdir(wifi_cfg_dir, 0777);
-    FILE *f = fopen(path, "w");
-    if (!f) return -1;
-    fchmod(fileno(f), 0600);
-    fprintf(f, "enabled=%d\nssid=%s\npsk=%s\n", wifi_enabled, saved_ssid, saved_psk);
-    return fclose(f);
+    char data[256];
+    int n;
+    if (!share_mounted || !share_path_is_mounted(wifi_cfg_dir)) return -1;
+    n = snprintf(data, sizeof data, "enabled=%d\nssid=%s\npsk=%s\n",
+                 wifi_enabled, saved_ssid, saved_psk);
+    if (n < 0 || (size_t)n >= sizeof data) return -1;
+    return share_atomic_write(wifi_cfg_dir, "wifi.conf", data, (size_t)n, 0600);
 }
 
 static int wifi_write_wpa_conf(void)                      /* /tmp/wpa.conf from the saved network */
