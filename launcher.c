@@ -90,6 +90,7 @@ static int ev_axis_sign[4] = {1, 1, 1, 1};
 static int uart_role_map[14] = {3,3,3,3,2,3,2,3,3,3,2,2,2,2};
 static int uart_bit_map[14] = {5,4,2,3,0,0,1,1,6,7,2,5,3,4};
 static int mapper_done, mapper_active, mapper_step;
+static int mapper_uart_wait_neutral; /* block UART capture until both pad MCUs are released */
 /* Do not accept the next wizard item until the control just captured is released.
  * Several kernels emit duplicate/late events (or multiple events in one read batch),
  * which otherwise make one press advance more than one step. */
@@ -281,6 +282,9 @@ static int uin_fd = -1;
 static char ev_name[MAX_EV][40];
 static unsigned long ev_cnt[MAX_EV];
 static int ev_abs_min[MAX_EV][ABS_CNT], ev_abs_max[MAX_EV][ABS_CNT], ev_abs_valid[MAX_EV][ABS_CNT];
+#if defined(RGOS_EVDEV_PAD)
+static unsigned char mapper_key_down[MAX_EV][KEY_MAX + 1];
+#endif
 
 #ifdef RGOS_SELFTEST
 static void mapper_capture_uart(int role, unsigned char edge) { (void)role; (void)edge; }
@@ -299,8 +303,18 @@ static void pad_feed(struct port *p, unsigned char c)
 
     unsigned char now = p->win[PAD_BTN], edge = now & (unsigned char)~p->prev;
     p->prev = now;
-    if (mapper_active) mapper_capture_uart(p->role, edge);
-    else {
+    if (mapper_active) {
+        if (mapper_uart_wait_neutral) {
+            int held = 0;
+            for (int i = 0; i < nports; i++)
+                if ((ports[i].role == R_PADL || ports[i].role == R_PADR) && ports[i].prev) held = 1;
+            if (!held) mapper_uart_wait_neutral = 0;
+        }
+        if (!mapper_uart_wait_neutral) {
+            mapper_capture_uart(p->role, edge);
+            if (edge) mapper_uart_wait_neutral = 1;
+        }
+    } else {
         for (int i = 0; i < 14; i++) if (uart_role_map[i] == p->role && (edge & (1u << uart_bit_map[i]))) {
             if (i == 1 || i == 9) kpush(K_A); else if (i == 0) kpush(K_B); else if (i == 2) kpush(K_FAV);
             else if (i == 10) kpush(K_UP); else if (i == 11) kpush(K_DOWN);
@@ -3392,8 +3406,10 @@ static void mapper_advance(void)
 static void input_mapper_start(void)
 {
     mapper_active = 1; mapper_step = 0;
+    mapper_uart_wait_neutral = 0;
 #if defined(RGOS_EVDEV_PAD)
     mapper_wait_release = 0; mapper_wait_dev = -1;
+    memset(mapper_key_down, 0, sizeof mapper_key_down);
     mapper_wait_type = mapper_wait_code = -1;
 #endif
     status_msg[0] = 0;
@@ -3592,9 +3608,20 @@ static void ev_pump(int i)
             }
 #endif
             if (mapper_active && ev_is_pad[i] && e[k].type == EV_KEY) {
+                if (e[k].code <= KEY_MAX) {
+                    if (e[k].value == 0) mapper_key_down[i][e[k].code] = 0;
+                    else if (e[k].value == 1) mapper_key_down[i][e[k].code] = 1;
+                }
                 if (mapper_wait_release) {
-                    if (i == mapper_wait_dev && mapper_wait_type == EV_KEY &&
-                        e[k].code == mapper_wait_code && e[k].value == 0) {
+                    if (mapper_wait_type != EV_KEY) continue;
+                    int held = 0;
+                    for (int d = 0; d < MAX_EV; d++) if (ev_is_pad[d]) {
+                        for (int c = 0; c <= KEY_MAX; c++) {
+                            if (mapper_key_down[d][c]) { held = 1; break; }
+                        }
+                        if (held) break;
+                    }
+                    if (!held) {
                         mapper_wait_release = 0; mapper_wait_dev = -1;
                         mapper_wait_type = mapper_wait_code = -1;
                     }
@@ -3609,11 +3636,27 @@ static void ev_pump(int i)
                 if (mapper_wait_release) {
                     if (i == mapper_wait_dev && mapper_wait_type == EV_ABS && c == mapper_wait_code) {
                         if (c == ABS_HAT0X || c == ABS_HAT0Y) {
-                            if (v == 0) { mapper_wait_release = 0; mapper_wait_dev = -1; mapper_wait_type = mapper_wait_code = -1; }
+                            if (v == 0) {
+                                int held = 0;
+                                for (int d = 0; d < MAX_EV; d++) if (ev_is_pad[d]) {
+                                    for (int key = 0; key <= KEY_MAX; key++) {
+                                        if (mapper_key_down[d][key]) { held = 1; break; }
+                                    }
+                                    if (held) break;
+                                }
+                                if (!held) { mapper_wait_release = 0; mapper_wait_dev = -1; mapper_wait_type = mapper_wait_code = -1; }
+                            }
                         } else if (ev_abs_valid[i][c]) {
                             int mid = ev_abs_min[i][c] + (ev_abs_max[i][c] - ev_abs_min[i][c]) / 2;
                             if (abs(v - mid) < (ev_abs_max[i][c] - ev_abs_min[i][c]) / 4) {
-                                mapper_wait_release = 0; mapper_wait_dev = -1; mapper_wait_type = mapper_wait_code = -1;
+                                int held = 0;
+                                for (int d = 0; d < MAX_EV; d++) if (ev_is_pad[d]) {
+                                    for (int key = 0; key <= KEY_MAX; key++) {
+                                        if (mapper_key_down[d][key]) { held = 1; break; }
+                                    }
+                                    if (held) break;
+                                }
+                                if (!held) { mapper_wait_release = 0; mapper_wait_dev = -1; mapper_wait_type = mapper_wait_code = -1; }
                             }
                         }
                     }
