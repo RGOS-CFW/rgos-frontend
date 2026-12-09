@@ -3501,6 +3501,9 @@ static int evdev_is_pad_caps(const char *name, const unsigned long *keys, const 
 }
 #endif
 static int ev_min[MAX_EV][2], ev_max[MAX_EV][2], ev_dir[MAX_EV][2];
+/* ABS hat switches can repeat non-zero values while held. Track each device's
+ * direction and emit navigation only when the hat changes direction. */
+static int ev_hat_dir[MAX_EV][2];
 static void ev_scan(void)
 {
     char path[32];
@@ -3511,6 +3514,8 @@ static void ev_scan(void)
         if (fd < 0) continue;
         ev_fd[i] = fd;
         ev_cnt[i] = 0;
+        ev_hat_dir[i][0] = ev_hat_dir[i][1] = 0;
+        ev_dir[i][0] = ev_dir[i][1] = 0;
         if (ioctl(fd, EVIOCGNAME(sizeof ev_name[i]), ev_name[i]) < 0) snprintf(ev_name[i], sizeof ev_name[i], "?");
         ev_is_pad[i] = 0;
 #if defined(RGOS_EVDEV_PAD)
@@ -3591,7 +3596,12 @@ static void ev_pump(int i)
     for (;;) {
         ssize_t n = read(ev_fd[i], e, sizeof e);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-        if (n <= 0) { close(ev_fd[i]); ev_fd[i] = 0; ev_is_pad[i] = 0; return; }       /* device unplugged */
+        if (n <= 0) {
+            close(ev_fd[i]); ev_fd[i] = 0; ev_is_pad[i] = 0;
+            ev_hat_dir[i][0] = ev_hat_dir[i][1] = 0;
+            ev_dir[i][0] = ev_dir[i][1] = 0;
+            return;
+        }       /* device unplugged */
         for (ssize_t k = 0; k < n / (ssize_t)sizeof e[0]; k++) {
             if (e[k].type != EV_SYN) ev_cnt[i]++;
             /* Power is a system control, never forward it to RetroArch as a game button. */
@@ -3678,8 +3688,16 @@ static void ev_pump(int i)
             if (ev_is_pad[i]) uin_ev_passthrough(i, &e[k]);
             if (e[k].type == EV_KEY && e[k].value == 1) { ev_total++; ev_lastcode = e[k].code; ev_key(e[k].code); }
             else if (e[k].type == EV_ABS) {
-                if (e[k].code == ABS_HAT0X && e[k].value) { ev_total++; kpush(e[k].value < 0 ? K_LEFT : K_RIGHT); }
-                else if (e[k].code == ABS_HAT0Y && e[k].value) { ev_total++; kpush(e[k].value < 0 ? K_UP : K_DOWN); }
+                if (e[k].code == ABS_HAT0X || e[k].code == ABS_HAT0Y) {
+                    int axis = e[k].code == ABS_HAT0X ? 0 : 1;
+                    int dir = e[k].value < 0 ? -1 : e[k].value > 0 ? 1 : 0;
+                    if (dir && dir != ev_hat_dir[i][axis]) {
+                        ev_total++;
+                        if (axis == 0) kpush(dir < 0 ? K_LEFT : K_RIGHT);
+                        else kpush(dir < 0 ? K_UP : K_DOWN);
+                    }
+                    ev_hat_dir[i][axis] = dir;
+                }
                 else if (e[k].code == ev_axis_map[0] || e[k].code == ev_axis_map[1])
                     ev_abs_dir(i, e[k].code == ev_axis_map[0] ? 0 : 1, e[k].code, e[k].value);
             }
