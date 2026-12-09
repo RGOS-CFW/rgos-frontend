@@ -95,7 +95,7 @@ static const char *const mapper_labels[18] = {"B button","A button","X button","
     "L1 shoulder","R1 shoulder","L2 trigger","R2 trigger","Select","Start",
     "D-pad Up","D-pad Down","D-pad Left","D-pad Right",
     "Move LEFT stick LEFT","Move LEFT stick UP","Move RIGHT stick LEFT","Move RIGHT stick UP"};
-#if defined(RGOS_EVDEV_PAD)
+#if defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
 #define MAPPER_STEPS 18
 #else
 #define MAPPER_STEPS 14
@@ -1628,6 +1628,12 @@ static void set_row(int i, struct row *r)
     snprintf(r->label, sizeof r->label, i == 0 ? "General" : i == 1 ? "Controller" : i == 2 ? "Customizability" : "Connectivity");
     r->kind = RK_CHEV;
 }
+#if DEV_HAS_STICKS
+#define NCTL 4
+#else
+#define NCTL 1                                         /* no sticks: only "Map controller buttons" */
+#endif
+#define CTL_ID(i) (DEV_HAS_STICKS ? (i) : 3)           /* visible row -> logical entry (0/1 flip X/Y, 2 recalibrate, 3 mapper) */
 static void ctl_row(int i, struct row *r)
 {
     if (i == 2) { snprintf(r->label, sizeof r->label, "Recalibrate sticks"); return; }
@@ -1636,6 +1642,7 @@ static void ctl_row(int i, struct row *r)
     r->kind = RK_SWITCH;
     r->on = i == 0 ? flip_x : flip_y;
 }
+static void ctl_row_vis(int i, struct row *r) { ctl_row(CTL_ID(i), r); }   /* visible row -> entry */
 static void gen_row(int i, struct row *r)
 {
     if (i == 2) {
@@ -2227,7 +2234,6 @@ static void core_make_dirs(void)
 #define NCUST 2
 #define NHL (NBTN + 2)
 #define NGEN 3
-#define NCTL 4
 
 /* how deep a screen is: moving to a deeper one slides in from the right, back to a shallower one from the left */
 static const int SC_DEPTH[] = {[SC_HOME] = 0, [SC_GAMES] = 1, [SC_SETTINGS] = 1, [SC_ROMS] = 2, [SC_SPLASH] = 0,
@@ -2300,7 +2306,7 @@ static void draw_screen(int screen, int sel)
         return;
     }
     if (screen == SC_CONTROLLER) {
-        draw_list(screen, "Controller", NCTL, ctl_sel, &ctl_top, ctl_row, "Nothing here yet", "A=Select,B=Back");
+        draw_list(screen, "Controller", NCTL, ctl_sel, &ctl_top, ctl_row_vis, "Nothing here yet", "A=Select,B=Back");
         draw_diag();
         return;
     }
@@ -3213,7 +3219,7 @@ static void config_load(void)
         tz_apply(v);                                   /* default zone; a saved choice (Settings) replaces it */
         n++;
     }
-    stick_fmt = SF_BE16;
+    stick_fmt = DEV_HAS_STICKS ? SF_BE16 : SF_OFF;           /* no sticks (Brick): decoder off unless rgos.stick= asks for it */
     stick_inv = DEV_STICK_INV;
     if (cmdline_arg("rgos.stick", v, sizeof v)) {
         static const char *const names[] = {"be16", "le16", "hi8", "lo8", "off"};
@@ -4793,7 +4799,7 @@ int main(void)
             } else if (screen == SC_CONTROLLER) {
                 if (k == K_UP) ctl_sel = (ctl_sel + NCTL - 1) % NCTL;
                 else if (k == K_DOWN) ctl_sel = (ctl_sel + 1) % NCTL;
-                else if (k == K_A) ctl_toggle(ctl_sel);
+                else if (k == K_A) ctl_toggle(CTL_ID(ctl_sel));
                 else if (k == K_B) { status_msg[0] = 0; screen = SC_SETTINGS; }
             } else if (screen == SC_CUSTOM) {
                 if (k == K_UP) cust_sel = (cust_sel + NCUST - 1) % NCUST;
