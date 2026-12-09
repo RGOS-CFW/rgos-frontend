@@ -90,6 +90,12 @@ static int ev_axis_sign[4] = {1, 1, 1, 1};
 static int uart_role_map[14] = {3,3,3,3,2,3,2,3,3,3,2,2,2,2};
 static int uart_bit_map[14] = {5,4,2,3,0,0,1,1,6,7,2,5,3,4};
 static int mapper_done, mapper_active, mapper_step;
+/* Do not accept the next wizard item until the control just captured is released.
+ * Several kernels emit duplicate/late events (or multiple events in one read batch),
+ * which otherwise make one press advance more than one step. */
+#if defined(RGOS_EVDEV_PAD)
+static int mapper_wait_release, mapper_wait_dev, mapper_wait_type, mapper_wait_code;
+#endif
 static char mapper_text[128];
 static const char *const mapper_labels[18] = {"B button","A button","X button","Y button",
     "L1 shoulder","R1 shoulder","L2 trigger","R2 trigger","Select","Start",
@@ -3386,6 +3392,10 @@ static void mapper_advance(void)
 static void input_mapper_start(void)
 {
     mapper_active = 1; mapper_step = 0;
+#if defined(RGOS_EVDEV_PAD)
+    mapper_wait_release = 0; mapper_wait_dev = -1;
+    mapper_wait_type = mapper_wait_code = -1;
+#endif
     status_msg[0] = 0;
     glog("input mapper: started for %s", DEV_NAME);
     mapper_show_step();
@@ -3405,10 +3415,14 @@ static int mapper_seen_evcode(int code)
     for (int i = 0; i < mapper_step; i++) if (evmap[i] == code) return 1;
     return 0;
 }
-static void mapper_capture_evdev(int code)
+static void mapper_capture_evdev(int dev, int code)
 {
     if (!mapper_active || mapper_step >= 14 || code <= 0 || code > KEY_MAX || mapper_seen_evcode(code)) return;
     evmap[mapper_step] = code;
+#if defined(RGOS_EVDEV_PAD)
+    mapper_wait_release = 1; mapper_wait_dev = dev;
+    mapper_wait_type = EV_KEY; mapper_wait_code = code;
+#endif
     glog("input mapper: %s -> evdev key 0x%x", mapper_labels[mapper_step], code);
     mapper_advance();
 }
@@ -3434,6 +3448,8 @@ static void mapper_capture_axis(int dev, int code, int value)
     if (abs(value - mid) < (hi - lo) / 4) return;
     for (int i = 0; i < ax; i++) if (ev_axis_map[i] == code) return;
     ev_axis_map[ax] = code; ev_axis_sign[ax] = value < mid ? 1 : -1;
+    mapper_wait_release = 1; mapper_wait_dev = dev;
+    mapper_wait_type = EV_ABS; mapper_wait_code = code;
     glog("input mapper: %s -> ABS %d (%d..%d)", mapper_labels[mapper_step], code, lo, hi);
     mapper_advance();
 }
@@ -3575,17 +3591,40 @@ static void ev_pump(int i)
                 continue;
             }
 #endif
-            if (mapper_active && ev_is_pad[i] && e[k].type == EV_KEY && e[k].value == 1) {
-                mapper_capture_evdev(e[k].code);
+            if (mapper_active && ev_is_pad[i] && e[k].type == EV_KEY) {
+                if (mapper_wait_release) {
+                    if (i == mapper_wait_dev && mapper_wait_type == EV_KEY &&
+                        e[k].code == mapper_wait_code && e[k].value == 0) {
+                        mapper_wait_release = 0; mapper_wait_dev = -1;
+                        mapper_wait_type = mapper_wait_code = -1;
+                    }
+                    continue;
+                }
+                if (e[k].value == 1) mapper_capture_evdev(i, e[k].code);
                 continue;
             }
 #if defined(RGOS_EVDEV_PAD)
             if (mapper_active && ev_is_pad[i] && e[k].type == EV_ABS) {
                 int step = mapper_step, c = e[k].code, v = e[k].value;
+                if (mapper_wait_release) {
+                    if (i == mapper_wait_dev && mapper_wait_type == EV_ABS && c == mapper_wait_code) {
+                        if (c == ABS_HAT0X || c == ABS_HAT0Y) {
+                            if (v == 0) { mapper_wait_release = 0; mapper_wait_dev = -1; mapper_wait_type = mapper_wait_code = -1; }
+                        } else if (ev_abs_valid[i][c]) {
+                            int mid = ev_abs_min[i][c] + (ev_abs_max[i][c] - ev_abs_min[i][c]) / 2;
+                            if (abs(v - mid) < (ev_abs_max[i][c] - ev_abs_min[i][c]) / 4) {
+                                mapper_wait_release = 0; mapper_wait_dev = -1; mapper_wait_type = mapper_wait_code = -1;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if ((step == 10 && c == ABS_HAT0Y && v < 0) ||
                     (step == 11 && c == ABS_HAT0Y && v > 0) ||
                     (step == 12 && c == ABS_HAT0X && v < 0) ||
                     (step == 13 && c == ABS_HAT0X && v > 0)) {
+                    mapper_wait_release = 1; mapper_wait_dev = i;
+                    mapper_wait_type = EV_ABS; mapper_wait_code = c;
                     glog("input mapper: %s -> hat axis %d", mapper_labels[step], c);
                     mapper_advance();
                 } else mapper_capture_axis(i, c, v);
