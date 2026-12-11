@@ -3824,10 +3824,19 @@ static void ev_pump(int i)
 static void share_make_dirs(void)
 {
     static const char *const dirs[] = {"/share/roms", "/share/saves", "/share/states", "/share/bios",
-                                       "/share/screenshots", 0};
+                                       "/share/screenshots", "/share/logs", 0};
     char path[160];
     for (int i = 0; dirs[i]; i++) mkdir(dirs[i], 0777);
     core_make_dirs();
+    /* Provision the complete diagnostics directory as soon as SHARE mounts.  Some logs
+       are event-driven (Wi-Fi attempts and game launches), so empty files are intentional. */
+    static const char *const logs[] = {"boot.log", "dmesg.log", "share.log", "modload.log",
+        "updater.log", "launcher-progress.log", "rgos.log", "retroarch.log", "wifi.log", 0};
+    for (int i = 0; logs[i]; i++) {
+        snprintf(path, sizeof path, SHARE_MNT "/logs/%s", logs[i]);
+        int fd = open(path, O_WRONLY | O_CREAT, 0666);
+        if (fd >= 0) close(fd);
+    }
     for (int i = 0; i < NSYS; i++) {
         snprintf(path, sizeof path, SHARE_MNT "/roms/%s", SYSTEMS[i].dir);
         mkdir(path, 0777);
