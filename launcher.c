@@ -4,6 +4,7 @@
  * the mounts and the first-boot SD card job. Restart / Power off are requested by exiting with
  * RGOS_EXIT_REBOOT / RGOS_EXIT_POWEROFF (see rgos.h). */
 #include <ctype.h>
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <net/if.h>
 #include <sys/klog.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
@@ -1805,6 +1807,8 @@ struct ap { char ssid[64]; int sig, secured; };
 static struct ap aps[32];
 static int ap_n, ap_sel, ap_top, conn_sel, conn_top;
 static int wifi_on;                                       /* wpa_supplicant + dhcpcd are running */
+static int wifi_associated;                               /* WPA handshake completed, even if DHCP has not */
+static char wifi_wpa_state[32];
 static char wifi_if[24], wifi_ssid[64], wifi_ip[40];      /* interface, current network, current IPv4 ("" = not connected) */
 static char saved_ssid[64], saved_psk[72];
 static int wifi_enabled;                                  /* saved switch position */
@@ -1953,29 +1957,51 @@ static int wifi_parse_scan(const char *txt, struct ap *out, int max)
     return n;
 }
 
-/* "wpa_cli status" -> wifi_ssid / wifi_ip; 1 = associated and has an address */
+/* wpa_cli status reports association, but normally does NOT report the DHCP address.
+ * Keep those two states separate: treating a missing ip_address= line as auth failure
+ * made every successful WPA handshake look like a bad password. */
 static int wifi_parse_status(const char *txt)
 {
-    int ok = 0;
-    wifi_ssid[0] = wifi_ip[0] = 0;
+    wifi_associated = 0;
+    wifi_ssid[0] = wifi_ip[0] = wifi_wpa_state[0] = 0;
     for (const char *p = txt; *p; ) {
         size_t l = strcspn(p, "\n");
-        if (!strncmp(p, "wpa_state=COMPLETED", 19)) ok = 1;
-        else if (!strncmp(p, "ssid=", 5) && l - 5 < sizeof wifi_ssid) snprintf(wifi_ssid, sizeof wifi_ssid, "%.*s", (int)(l - 5), p + 5);
-        else if (!strncmp(p, "ip_address=", 11) && l - 11 < sizeof wifi_ip) snprintf(wifi_ip, sizeof wifi_ip, "%.*s", (int)(l - 11), p + 11);
+        if (l >= 19 && !strncmp(p, "wpa_state=COMPLETED", 19)) wifi_associated = 1;
+        else if (l > 5 && !strncmp(p, "ssid=", 5) && l - 5 < sizeof wifi_ssid) snprintf(wifi_ssid, sizeof wifi_ssid, "%.*s", (int)(l - 5), p + 5);
+        else if (l > 11 && !strncmp(p, "ip_address=", 11) && l - 11 < sizeof wifi_ip) snprintf(wifi_ip, sizeof wifi_ip, "%.*s", (int)(l - 11), p + 11);
+        else if (l > 10 && !strncmp(p, "wpa_state=", 10) && l - 10 < sizeof wifi_wpa_state) snprintf(wifi_wpa_state, sizeof wifi_wpa_state, "%.*s", (int)(l - 10), p + 10);
         p += l + (p[l] ? 1 : 0);
     }
-    if (!ok) wifi_ssid[0] = wifi_ip[0] = 0;
-    return ok && wifi_ip[0];
+    if (!wifi_associated) wifi_ssid[0] = wifi_ip[0] = 0;
+    return wifi_associated;
 }
 
-static int wifi_status(void)                              /* asks the running supplicant */
+static int wifi_get_ipv4(void)                           /* DHCP address from the kernel, not wpa_supplicant */
+{
+    struct ifreq ifr;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    wifi_ip[0] = 0;
+    if (fd < 0) return -1;
+    memset(&ifr, 0, sizeof ifr);
+    strncpy(ifr.ifr_name, wifi_if, IFNAMSIZ - 1);
+    ifr.ifr_name[IFNAMSIZ - 1] = 0;
+    if (ioctl(fd, SIOCGIFADDR, &ifr) == 0) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, wifi_ip, sizeof wifi_ip)) wifi_ip[0] = 0;
+    }
+    close(fd);
+    return wifi_ip[0] ? 0 : -1;
+}
+
+static int wifi_status(void)                              /* 1 = associated and has a DHCP address */
 {
     char o[1024];
-    if (!wifi_on) { wifi_ssid[0] = wifi_ip[0] = 0; return 0; }
+    if (!wifi_on) { wifi_ssid[0] = wifi_ip[0] = wifi_wpa_state[0] = 0; wifi_associated = 0; return 0; }
     const char *const a[] = {"/bin/wpa_cli", "-p", WPA_CTRL, "-i", wifi_if, "status", NULL};
-    if (run_cmd(a, o, sizeof o, 5) != 0) { wifi_ssid[0] = wifi_ip[0] = 0; return 0; }
-    return wifi_parse_status(o);
+    if (run_cmd(a, o, sizeof o, 5) != 0) { wifi_ssid[0] = wifi_ip[0] = 0; wifi_associated = 0; return 0; }
+    if (!wifi_parse_status(o)) return 0;
+    if (!wifi_ip[0]) wifi_get_ipv4();
+    return wifi_ip[0] != 0;
 }
 
 
@@ -2125,8 +2151,9 @@ static int wifi_start(void)                               /* 0 = running; -1 = s
     const char *const sup[] = {"/bin/wpa_supplicant", "-B", "-i", wifi_if, "-c", WPA_CONF, NULL};
     if (run_cmd(sup, NULL, 0, 15) != 0) { snprintf(status_msg, sizeof status_msg, "Could not start wpa_supplicant"); return -1; }
     const char *const dh[] = {"/bin/dhcpcd", "-4", "-b", "-q", wifi_if, NULL};
-    run_cmd(dh, NULL, 0, 15);
-    wifi_on = 1;
+    wifi_on = 1;                                           /* allow status polling while DHCP starts */
+    int dh_rc = run_cmd(dh, NULL, 0, 15);
+    if (dh_rc != 0) glog("wifi: dhcpcd start returned %d on %s", dh_rc, wifi_if);
     wifi_enabled = 1;
     wifi_cfg_save();
     return 0;
@@ -2139,8 +2166,8 @@ static void wifi_stop(void)
         run_cmd(dh, NULL, 0, 10);
         run_cmd(wc, NULL, 0, 5);
     }
-    wifi_on = 0; wifi_enabled = 0;
-    wifi_ssid[0] = wifi_ip[0] = 0;
+    wifi_on = 0; wifi_enabled = 0; wifi_associated = 0;
+    wifi_ssid[0] = wifi_ip[0] = wifi_wpa_state[0] = 0;
     wifi_cfg_save();
 }
 static void wifi_resume(void)                             /* Wi-Fi was left on: bring it back the first time it is needed */
@@ -2176,11 +2203,27 @@ static int wifi_connect(const char *ssid, const char *psk)   /* saves the networ
     wifi_write_wpa_conf();
     const char *const rc[] = {"/bin/wpa_cli", "-p", WPA_CTRL, "-i", wifi_if, "reconfigure", NULL};
     run_cmd(rc, NULL, 0, 5);
-    for (int i = 0; i < 30; i++) {
+    wifi_associated = 0;
+    for (int i = 0; i < 40; i++) {
         sleep(1);
-        if (wifi_status()) { snprintf(status_msg, sizeof status_msg, "Connected to %.32s", wifi_ssid); return 0; }
+        if (wifi_status()) {
+            snprintf(status_msg, sizeof status_msg, "Connected to %.32s", wifi_ssid);
+            glog("wifi: connected ssid=%.32s ip=%s", wifi_ssid, wifi_ip);
+            return 0;
+        }
+        /* A completed WPA handshake with no address is a DHCP/router problem, not a bad password. */
+        if (wifi_associated) {
+            wifi_get_ipv4();
+            if (wifi_ip[0]) { snprintf(status_msg, sizeof status_msg, "Connected to %.32s", wifi_ssid); return 0; }
+        }
     }
-    snprintf(status_msg, sizeof status_msg, psk[0] ? "Could not connect: check the password" : "Could not connect");
+    if (wifi_associated) {
+        snprintf(status_msg, sizeof status_msg, "Wi-Fi connected; no IP from DHCP");
+        glog("wifi: WPA associated with %.32s but DHCP gave no IPv4 address", wifi_ssid);
+    } else {
+        snprintf(status_msg, sizeof status_msg, psk[0] ? "Authentication failed; verify password/security" : "Could not associate with network");
+        glog("wifi: association failed ssid=%.32s state=%s (password is not confirmed wrong)", ssid, wifi_wpa_state);
+    }
     return -1;
 }
 static void wifi_forget(void)
@@ -2857,9 +2900,9 @@ static int run_wifi_tests(const char *dir)
     bad += check(n == 3, "scan: duplicates merged, hidden SSID dropped");
     bad += check(!strcmp(a[0].ssid, "Home") && a[0].sig == -40 && a[0].secured, "scan: strongest first, strongest signal kept");
     bad += check(!strcmp(a[1].ssid, "Neighbour") && a[1].secured && !strcmp(a[2].ssid, "Cafe") && !a[2].secured, "scan: security detected (WPA/SAE vs open)");
-    bad += check(wifi_parse_status("bssid=aa\nssid=Home\nip_address=192.168.1.20\nwpa_state=COMPLETED\n") == 1 && !strcmp(wifi_ssid, "Home") && !strcmp(wifi_ip, "192.168.1.20"), "status: connected with an address");
+    bad += check(wifi_parse_status("bssid=aa\nssid=Home\nip_address=192.168.1.20\nwpa_state=COMPLETED\n") == 1 && !strcmp(wifi_ssid, "Home") && !strcmp(wifi_ip, "192.168.1.20"), "status: WPA association and optional IP parsed");
     bad += check(wifi_parse_status("wpa_state=SCANNING\n") == 0 && !wifi_ip[0], "status: not connected");
-    bad += check(wifi_parse_status("ssid=Home\nwpa_state=COMPLETED\n") == 0, "status: associated without an address is not online");
+    bad += check(wifi_parse_status("ssid=Home\nwpa_state=COMPLETED\n") == 1 && wifi_associated && !wifi_ip[0], "status: WPA association is distinct from DHCP address");
     bad += check(wifi_make_conf("Home", "secretpass", c, sizeof c) == 0 && strstr(c, "psk=\"secretpass\"") && strstr(c, "ssid=\"Home\""), "conf: WPA network");
     bad += check(wifi_make_conf("Cafe", "", c, sizeof c) == 0 && strstr(c, "key_mgmt=NONE") && !strstr(c, "psk"), "conf: open network");
     bad += check(wifi_make_conf("", "", c, sizeof c) == 0 && !strstr(c, "network="), "conf: no network, control socket only");
