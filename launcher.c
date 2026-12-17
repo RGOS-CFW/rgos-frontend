@@ -4536,6 +4536,27 @@ static void ev_abs_dir(int i, int axis, int code, int value)      /* per-device 
 
 static void uin_ev_passthrough(int dev, const struct input_event *e);
 
+/* MENU button on evdev targets (RG35XX H, RG34XX-SP): BTN_MODE on the handheld's pad, or KEY_MENU on a
+ * separate key node. It is a launcher control, never a game input: a click during a game opens the
+ * in-game menu and MENU + START force quits, exactly like the MENU button of the UART pads. */
+static unsigned char ev_menu_held_dev[MAX_EV];
+static int gm_open;                                       /* in-game menu is showing (defined with the menu below) */
+static int ev_menu_code(int code)
+{
+#if defined(RGOS_EVDEV_PAD)
+    if (code != BTN_MODE && code != KEY_MENU) return 0;
+    for (int i = 0; i < 14; i++) if (evmap[i] == code) return 0;     /* the player mapped it to a game button */
+    return 1;
+#else
+    (void)code; return 0;
+#endif
+}
+static int ev_menu_held(void)
+{
+    for (int i = 0; i < MAX_EV; i++) if (ev_menu_held_dev[i]) return 1;
+    return 0;
+}
+
 static void ev_pump(int i)
 {
     struct input_event e[16];
@@ -4546,6 +4567,7 @@ static void ev_pump(int i)
             close(ev_fd[i]); ev_fd[i] = 0; ev_is_pad[i] = 0;
             ev_hat_dir[i][0] = ev_hat_dir[i][1] = 0;
             ev_dir[i][0] = ev_dir[i][1] = 0;
+            ev_menu_held_dev[i] = 0;
             khold_clear();
             return;
         }       /* device unplugged */
@@ -4568,6 +4590,10 @@ static void ev_pump(int i)
             }
 #endif
 #if defined(RGOS_EVDEV_PAD)
+            if (!mapper_active && e[k].type == EV_KEY && ev_menu_code(e[k].code)) {
+                if (e[k].value != 2) ev_menu_held_dev[i] = e[k].value != 0;
+                continue;
+            }
             if (mapper_active && ev_is_pad[i] && e[k].type == EV_KEY) {
                 if (e[k].code <= KEY_MAX) {
                     if (e[k].value == 0) mapper_key_down[i][e[k].code] = 0;
@@ -4637,7 +4663,7 @@ static void ev_pump(int i)
             }
 #endif
             if (mapper_active) continue;
-            if (ev_is_pad[i]) uin_ev_passthrough(i, &e[k]);
+            if (ev_is_pad[i] && !gm_open) uin_ev_passthrough(i, &e[k]);   /* the menu owns the pad: the frozen game must not queue it */
             if (e[k].type == EV_KEY && e[k].value == 0) khold(ev_dirkey(e[k].code), 0);
             else if (e[k].type == EV_KEY && e[k].value == 1) { ev_total++; ev_lastcode = e[k].code; ev_key(e[k].code); }
             else if (e[k].type == EV_ABS) {
@@ -5553,6 +5579,10 @@ static int quit_combo_held(void)
         if (ports[i].role == R_PADL && (ports[i].prev & 0x80)) menu = 1;
         if (ports[i].role == R_PADR && (ports[i].prev & 0x80)) start = 1;
     }
+#if defined(RGOS_EVDEV_PAD)
+    if (ev_menu_held()) menu = 1;
+    if (evpad_on[9]) start = 1;
+#endif
     return menu && start;
 }
 
@@ -5716,7 +5746,7 @@ static int soft_quit_held(void)
 #define GM_N 3
 static const char *const GM_LABEL[GM_N] = {"Resume", "Restart game", "Quit game"};
 static unsigned char *gm_snap;
-static int gm_open, gm_sel, menu_prev, menu_used;
+static int gm_sel, menu_prev, menu_used;
 static long menu_down_ms;                             /* when MENU went down; a hold > 1 s is not a click */
 
 static void gm_draw(int off)                          /* off = how much of the panel is visible */
@@ -5957,7 +5987,11 @@ int main(void)
 
         if (game_pid > 0) {                               /* a game is running: RetroArch owns screen and pad */
             int st = 0, forced = 0, ended = 0, relaunch = 0, kk;
-            int m = pad_held(R_PADL, 0x80), sbtn = pad_held(R_PADR, 0x80), click = 0;
+            int m = pad_held(R_PADL, 0x80) || ev_menu_held();
+            int sbtn = pad_held(R_PADR, 0x80), click = 0;
+#if defined(RGOS_EVDEV_PAD)
+            if (evpad_on[9]) sbtn = 1;                    /* START on the evdev pad */
+#endif
             if (m && !menu_prev) { menu_used = 0; menu_down_ms = now_ms(); }   /* a MENU click = short press + release, no START */
             if (m && sbtn) menu_used = 1;
             if (!m && menu_prev && !menu_used && now_ms() - menu_down_ms <= 1000) click = 1;
