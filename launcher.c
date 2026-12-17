@@ -388,6 +388,7 @@ static char fb_env[48];                    /* "WxH:STRIDE:ROT", handed to RetroA
 static unsigned long ev_total __attribute__((unused));   /* evdev key presses seen */
 static int ev_lastcode __attribute__((unused));
 static volatile sig_atomic_t suspend_requested;
+static long resume_quiet_until;                          /* now_ms() until which power/lid events are ignored (set on resume) */
 static int ev_fd[MAX_EV];
 static int ev_is_pad[MAX_EV];
 static int uin_fd = -1;
@@ -4542,14 +4543,17 @@ static void ev_pump(int i)
             if (e[k].type != EV_SYN) ev_cnt[i]++;
             /* Power is a system control, never forward it to RetroArch as a game button. */
             if (e[k].type == EV_KEY && e[k].code == KEY_POWER) {
-                if (e[k].value == 1) suspend_requested = 1;
+                /* The press that wakes the device is queued by the PMIC driver and only read after resume.
+                 * Without the quiet window it looks like a fresh "suspend" request and the panel flashes on
+                 * then immediately goes back to sleep. */
+                if (e[k].value == 1 && now_ms() >= resume_quiet_until) suspend_requested = 1;
                 continue;
             }
 #if defined(RGOS_DEVICE_RG34XXSP)
             /* Clamshell: closing the lid suspends, exactly like the power key. Opening it needs no
              * action here (the wake source resumes system_suspend()); the switch is never a game input. */
             if (e[k].type == EV_SW && e[k].code == SW_LID) {
-                if (e[k].value == 1) suspend_requested = 1;
+                if (e[k].value == 1 && now_ms() >= resume_quiet_until) suspend_requested = 1;
                 continue;
             }
 #endif
@@ -5886,6 +5890,8 @@ int main(void)
         if (suspend_requested) {
             suspend_requested = 0;
             int slept = system_suspend();
+            resume_quiet_until = now_ms() + 1500;        /* CLOCK_MONOTONIC stops in suspend, so this starts at resume: swallow the wake key press */
+            suspend_requested = 0;
             bat_t = -100000;                             /* CLOCK_MONOTONIC stops in suspend: re-read the battery now */
             if (slept < 0)
                 snprintf(status_msg, sizeof status_msg, "Sleep unavailable on this kernel");
