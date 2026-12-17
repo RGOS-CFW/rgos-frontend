@@ -362,6 +362,25 @@ static int scr_collect(struct want *w)
     return n;
 }
 
+/* Box art comes from images.launchbox-app.com. LaunchBox itself fetches it over plain http://, and the https side of that
+ * host does not reliably work (certificate / TLS errors), which is why the database (gamesdb.*, https) downloaded but every
+ * image failed. Try the scheme that worked last first, then the other one; art is public and not sensitive. */
+static int scr_img_http;                                  /* 1 = http:// worked last time, try it first */
+static int scr_image(const char *file, const char *dst)
+{
+    char url[224];
+    for (int k = 0; k < 2; k++) {
+        int http = k ? !scr_img_http : scr_img_http;
+        snprintf(url, sizeof url, "%s://images.launchbox-app.com/%s", http ? "http" : "https", file);
+        if (!scr_curl(url, dst, NULL)) { scr_img_http = http; return 0; }
+        if (k == 0) {                                     /* log the first failure per run, the second is what the toast reports */
+            static int logged;
+            if (logged++ < 10) glog("scraper: %s failed: curl rc=%d (%s) %s", url, scr_rc, scr_why(scr_rc), scr_errline);
+        }
+    }
+    return -1;
+}
+
 static void scr_work(int update_only)                    /* the child */
 {
     mkdir(SCR_DIR, 0777);
@@ -405,18 +424,17 @@ static void scr_work(int update_only)                    /* the child */
     for (int i = 0; i < n; i++) {
         if (!w[i].file[0]) continue;
         const char *dot = strrchr(w[i].file, '.');
-        char url[192], dst[320];
+        char dst[320];
         if (!dot || strpbrk(w[i].file, " ?#%")) continue;
         scr_say("Downloading %d of %d", i + 1, n);
         mkdir(SHARE_MNT "/boxart", 0777);
         snprintf(dst, sizeof dst, SHARE_MNT "/boxart/%s", w[i].dir);
         mkdir(dst, 0777);
         snprintf(dst, sizeof dst, SHARE_MNT "/boxart/%s/%s%s", w[i].dir, w[i].base, !strcasecmp(dot, ".png") ? ".png" : ".jpg");
-        snprintf(url, sizeof url, "https://images.launchbox-app.com/%s", w[i].file);
-        if (!scr_curl(url, dst, NULL)) { found++; streak = 0; continue; }
+        if (!scr_image(w[i].file, dst)) { found++; streak = 0; continue; }
         failed++;
         streak++;
-        if (failed <= 10) glog("scraper: %s failed: curl rc=%d (%s) %s", url, scr_rc, scr_why(scr_rc), scr_errline);
+        if (failed <= 10) glog("scraper: %s failed over https and http: curl rc=%d (%s) %s", w[i].file, scr_rc, scr_why(scr_rc), scr_errline);
         /* a dead connection or a refusing server fails every image alike: stop instead of grinding through thousands */
         if (streak >= (found ? 25 : 8)) { scr_fail("Art download failed"); return; }
     }
