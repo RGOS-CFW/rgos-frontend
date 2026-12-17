@@ -853,13 +853,30 @@ static const int BTN_ICON[NBTN] = {I_GAMES, I_STAR, I_CLOCK, I_SETTINGS, I_RESTA
 static int home_order[NBTN] = {HB_GAMES, HB_FAV, HB_HIST, HB_SETTINGS, HB_RESTART, HB_POWER};
 static unsigned home_hidden;
 static int home_cols = HOME_COLS_DEF;
-static int hv[NBTN], hv_n;
+static int home_classic = 1;                              /* layout style: 1 = Original (default, every button a tile), 0 = Dock (Settings / Restart / Power off in the footer) */
+static int hv[NBTN], hv_n, hv_tiles;
+/* Settings, Restart and Power off are small buttons in the footer; everything else is a big tile. */
+static int home_is_sys(int b) { return b == HB_SETTINGS || b == HB_RESTART || b == HB_POWER; }
 
 static void home_rebuild(void)
 {
     hv_n = 0;
-    for (int i = 0; i < NBTN; i++)
-        if (!(home_hidden >> home_order[i] & 1u)) hv[hv_n++] = home_order[i];
+    for (int sys = 0; sys < 2; sys++) {                   /* tiles first, then the footer buttons */
+        for (int i = 0; i < NBTN; i++)
+            if ((!home_classic && home_is_sys(home_order[i])) == sys && !(home_hidden >> home_order[i] & 1u)) hv[hv_n++] = home_order[i];
+        if (!sys) hv_tiles = hv_n;
+    }
+}
+/* Up / Down: the tile rows, then the footer as one more row, wrapping around. dir = +1 down, -1 up. */
+static int home_vmove(int sel, int dir)
+{
+    int cols = home_cols, rows = (hv_tiles + cols - 1) / cols, foot = hv_n - hv_tiles;
+    int row = sel < hv_tiles ? sel / cols : rows, col = sel < hv_tiles ? sel % cols : sel - hv_tiles;
+    int total = rows + (foot > 0);
+    row = (row + dir + total) % total;
+    int first = row < rows ? row * cols : hv_tiles;
+    int len = row < rows ? (hv_tiles - first < cols ? hv_tiles - first : cols) : foot;
+    return first + (col < len ? col : len - 1);
 }
 static int home_pos(int b)                                /* position of button b on the home screen (0 if not shown) */
 {
@@ -872,6 +889,7 @@ static void home_reset(void)
     memcpy(home_order, def, sizeof home_order);
     home_hidden = 0;
     home_cols = HOME_COLS_DEF;
+    home_classic = 1;                                     /* the default style is Original */
     home_rebuild();
 }
 __attribute__((constructor)) static void home_init(void) { home_reset(); }
@@ -1784,7 +1802,7 @@ out:
     return rc;
 }
 
-/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, ledsplit=, ledcolorr=, ledfollow=, homecols=, homehide=, homeorder= (the last five only when not the default) */
+/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, ledsplit=, ledcolorr=, ledfollow=, homestyle=0 (Dock), homecols=, homehide=, homeorder= (the last six only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
     char b[2048];
@@ -1799,6 +1817,7 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     if (led_color) CFG_APPEND("ledcolor=%d\n", led_color);
     if (led_follow) CFG_APPEND("ledfollow=1\n");
     if (led_split) CFG_APPEND("ledsplit=1\nledcolorr=%d\n", led_color_r);
+    if (!home_classic) CFG_APPEND("homestyle=0\n");       /* Original is the default: only Dock is stored */
     if (home_cols != HOME_COLS_DEF) CFG_APPEND("homecols=%d\n", home_cols);
     if (home_hidden) CFG_APPEND("homehide=%u\n", home_hidden);
     {
@@ -1858,6 +1877,8 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
         } else if (!strncmp(line, "ledcolorr=", 10)) {
             int v = atoi(line + 10);
             led_color_r = v > 0 && v < NLEDS ? v : 0;
+        } else if (!strncmp(line, "homestyle=", 10)) {
+            home_classic = atoi(line + 10) != 0;           /* 0 = Dock; 1 (older configs) or anything else = Original */
         } else if (!strncmp(line, "homecols=", 9)) {
             int v = atoi(line + 9);
             if (v >= HOME_COLS_MIN && v <= HOME_COLS_MAX) home_cols = v;
@@ -2104,8 +2125,15 @@ static void cust_row(int i, struct row *r)
     snprintf(r->value, sizeof r->value, "%s", THEMES[theme].name);
     r->kind = RK_PLAIN;
 }
-static void hl_row(int i, struct row *r)                 /* 0 = buttons per row, 1..NBTN = the buttons in order, NBTN+1 = reset */
+static void hl_row(int i, struct row *r)                 /* 0 = style, 1 = buttons per row, 2..NBTN+1 = the buttons in order, NBTN+2 = reset */
 {
+    if (i == 0) {
+        snprintf(r->label, sizeof r->label, "Layout style");
+        snprintf(r->value, sizeof r->value, "%s", home_classic ? "Original" : "Dock");
+        r->kind = RK_PLAIN;
+        return;
+    }
+    i--;
     if (i == 0) {
         snprintf(r->label, sizeof r->label, "Buttons per row");
         snprintf(r->value, sizeof r->value, "%d", home_cols);
@@ -2876,7 +2904,7 @@ static void core_make_dirs(void)
 #include "scraper.h"
 
 #define NSET 5
-#define NHL (NBTN + 2)
+#define NHL (NBTN + 3)
 #define NGEN 3
 
 /* how deep a screen is: moving to a deeper one slides in from the right, back to a shallower one from the left */
@@ -2966,7 +2994,7 @@ static void draw_screen(int screen, int sel)
         return;
     }
     if (screen == SC_HOMELAYOUT) {
-        draw_list(screen, "Home layout", NHL, hl_sel, &hl_top, hl_row, "Nothing here yet", "A=Show/Hide,L/R=Move,B=Back");
+        draw_list(screen, "Home layout", NHL, hl_sel, &hl_top, hl_row, "Nothing here yet", "A=Change,L/R=Move,B=Back");
         draw_diag();
         return;
     }
@@ -3000,20 +3028,24 @@ static void draw_screen(int screen, int sel)
         return;
     }
 
-    /* home (Xenon layout): a grid of square tiles, then a name bar with the selected tile's name and a one-line description */
-    draw_title("RG OS");
-
+    /* home: square tiles, a name bar with the selection's name and a one-line description, and in the footer
+     * the key hints (left), the wordmark (centre) and the small system buttons (right) */
+    if (home_classic) draw_title("RG OS");
     int top = HDR_H + LH * 50 / 1000, bot = LH * 625 / 1000;
-    int n = hv_n, cols = home_cols, rows = (n + cols - 1) / cols;
-    if (sel >= n) sel = n - 1;
+    int n = hv_tiles, cols = home_cols, rows = n ? (n + cols - 1) / cols : 1;
+    if (sel >= hv_n) sel = hv_n - 1;
     int size = (bot - top) * 100 / (rows * 100 + (rows - 1) * 12);      /* rows + gaps of 12 % */
     int wmax = LW * 84 / 100 * 100 / (cols * 100 + (cols - 1) * 12);
     if (size > wmax) size = wmax;
+    if (!home_classic) size = size * 86 / 100;                            /* a little smaller than the space allows */
     if (size < 1) size = 1;
     int gap = size * 12 / 100;
-    int y0 = top + (bot - top - (rows * size + (rows - 1) * gap)) / 2;
-    int rad = size * 9 / 100 > 3 ? size * 9 / 100 : 3, bd = LH >= 600 ? 3 : 2;
+    int gridh = rows * size + (rows - 1) * gap;
+    int bh = LH * 95 / 1000;
+    int grouph = gridh + LH * 45 / 1000 + bh + LH * 55 / 1000;   /* tiles + name bar + description, centred as one */
+    int y0 = home_classic ? top + (bot - top - gridh) / 2 : HDR_H + (FTR_Y - HDR_H - grouph) / 2;
     int gridw = cols * size + (cols - 1) * gap;
+    int rad = size * 9 / 100 > 3 ? size * 9 / 100 : 3, bd = LH >= 600 ? 3 : 2;
     if (!hp_init || ui_snap) { for (int i = 0; i < NBTN; i++) hp[i] = i == sel; hp_init = 1; }
     for (int i = 0; i < NBTN; i++) hp[i] = follow(hp[i], i == sel ? 1.0f : 0.0f, 20.0f);
 
@@ -3046,9 +3078,9 @@ static void draw_screen(int screen, int sel)
             icon(BTN_ICON[bt], x + size / 2, y + size / 2 - bob, size * 52 / 100, fg, fill);
         }
 
-    int bh = LH * 95 / 1000, bw = gridw > LW * 56 / 100 ? gridw : LW * 56 / 100;
+    int bw = home_classic && gridw > LW * 56 / 100 ? gridw : LW * 56 / 100;
     if (bw > LW - 2 * STATUS_X) bw = LW - 2 * STATUS_X;
-    int bx = (LW - bw) / 2, by = bot + LH * 38 / 1000;
+    int bx = (LW - bw) / 2, by = home_classic ? bot + LH * 38 / 1000 : y0 + gridh + LH * 45 / 1000;
     int bt = hv[sel];
     static int nb_prev = -1, nb_dir = 1;
     static float nb_f = 1.0f;
@@ -3072,6 +3104,18 @@ static void draw_screen(int screen, int sel)
     ftext_c(FT_SMALL, LW / 2 + slide / 2, dy, BTN_DESC[bt], mixc(mixc(C_DIM, bg_at(dy), nb_f), bg_at(dy), pb), bg_at(dy));
 
     draw_hints(STATUS_X, FOOT_CY, "<>=Move,A=Select");
+    rgb fbg = mixc(C_BG, C_BG_TOP, 0.35f);                              /* the footer band (draw_chrome) */
+    if (!home_classic) ftext_c(FT_LABEL, LW / 2, FOOT_CY, "RG OS", C_TITLE, fbg);
+    int fs = LH * 82 / 1000, fg_ = fs * 22 / 100, fr = fs / 6;
+    int fx = LW - STATUS_X - ((hv_n - hv_tiles) * (fs + fg_) - fg_);
+    for (int i = hv_tiles; i < hv_n; i++, fx += fs + fg_) {
+        float h = hp[i];
+        int fy = FOOT_CY - fs / 2;
+        rgb fill = mixc(C_SEL, C_PANEL, h), fg = mixc(C_SEL_FG, C_BTN_FG, h);
+        if (h > 0.05f) rrect(fx - bd, fy - bd, fs + 2 * bd, fs + 2 * bd, fr + bd, mixc(C_RING, fbg, h), fbg);
+        rrect(fx, fy, fs, fs, fr, fill, h > 0.05f ? mixc(C_RING, fbg, h) : fbg);
+        icon(BTN_ICON[hv[i]], fx + fs / 2, FOOT_CY, fs * 66 / 100, fg, fill);
+    }
     draw_diag();
 }
 
@@ -4860,9 +4904,11 @@ static void home_changed(void)                        /* Settings > Customizabil
 static void hl_toggle(int row)                        /* A on a row: cycle the column count, show / hide a button, or reset */
 {
     if (row == 0) {
+        home_classic = !home_classic;
+    } else if (row == 1) {
         home_cols = home_cols >= HOME_COLS_MAX ? HOME_COLS_MIN : home_cols + 1;
-    } else if (row <= NBTN) {
-        int b = home_order[row - 1];
+    } else if (row <= NBTN + 1) {
+        int b = home_order[row - 2];
         if (b == HB_SETTINGS) { snprintf(status_msg, sizeof status_msg, "Settings must stay visible"); return; }
         home_hidden ^= 1u << b;
     } else {
@@ -4874,14 +4920,16 @@ static void hl_toggle(int row)                        /* A on a row: cycle the c
 static int hl_move(int row, int dir)                  /* L/R: change the column count, or move a button up (-1) / down (+1); returns the selected row */
 {
     if (row == 0) {
+        home_classic = !home_classic;
+    } else if (row == 1) {
         home_cols += dir;
         if (home_cols < HOME_COLS_MIN) home_cols = HOME_COLS_MAX;
         if (home_cols > HOME_COLS_MAX) home_cols = HOME_COLS_MIN;
-    } else if (row <= NBTN) {
-        int p = row - 1, q = p + (dir < 0 ? -1 : 1);
+    } else if (row <= NBTN + 1) {
+        int p = row - 2, q = p + (dir < 0 ? -1 : 1);
         if (q < 0 || q >= NBTN) return row;
         int t = home_order[p]; home_order[p] = home_order[q]; home_order[q] = t;
-        row = q + 1;
+        row = q + 2;
     } else {
         return row;
     }
@@ -5965,10 +6013,11 @@ int main(void)
                 int hb = hv[sel];                                              /* the button under the selection */
                 if (k == K_LEFT) sel = (sel + hv_n - 1) % hv_n;
                 else if (k == K_RIGHT) sel = (sel + 1) % hv_n;
+                else if (!home_classic && (k == K_UP || k == K_DOWN)) sel = home_vmove(sel, k == K_DOWN ? 1 : -1);
                 else if (k == K_DOWN) sel = sel + home_cols < hv_n ? sel + home_cols : sel % home_cols < hv_n ? sel % home_cols : 0;   /* next row, same column; the last row wraps to the first */
                 else if (k == K_UP) {
                     int up = sel - home_cols;
-                    if (up < 0) { up = sel; while (up + home_cols < hv_n) up += home_cols; }                                        /* first row wraps to the last row, same column */
+                    if (up < 0) { up = sel; while (up + home_cols < hv_n) up += home_cols; }   /* first row wraps to the last row, same column */
                     sel = up;
                 }
                 else if (k == K_A) {
