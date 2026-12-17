@@ -3,12 +3,18 @@
  * unpacks. The work runs in a forked child; its progress line is read back from SCR_STATUS.
  * Art preference per game: 3D box, then 3D cartridge, then flat box front, then cart front, then title
  * screenshot, then gameplay screenshot (SCR_TYPES); within a type North America beats World beats the rest.
- * Games that already have art in /share/boxart are never touched. */
+ * Games that already have art in /share/boxart are never touched.
+ * Every step is logged ("scraper: ...") to SHARE/logs/rgos.log, and the toast names the reason a run failed.
+ * Everything here is HTTPS, and the certificate check needs a correct date. The device has no NTP and only an RTC
+ * that can be wrong or unset, so scr_clock_sync() takes the time from the Date: header of a plain-HTTP reply. */
 #define SCR_DIR    SHARE_MNT "/scraper"
 #define SCR_ZIP    SCR_DIR "/Metadata.zip"
 #define SCR_SEL    SCR_DIR "/systems.txt"
 #define SCR_STATUS "/tmp/scrape.status"
+#define SCR_ERR    "/tmp/scrape.err"                      /* curl / unzip stderr of the step that just ran */
+#define SCR_UA     "RGOS-launcher"
 #define SCR_MAX    8192                                   /* games per run */
+#define SCR_MIN_TIME 1704067200L                          /* 2024-01-01: no real clock reads earlier than this */
 
 static const struct { const char *dir, *platform; } SCR_PLAT[] = {
     {"nes", "Nintendo Entertainment System"}, {"atari2600", "Atari 2600"}, {"atari5200", "Atari 5200"},
@@ -143,17 +149,63 @@ static void scr_say(const char *fmt, ...)                 /* one line, replaced 
     rename(SCR_STATUS ".new", SCR_STATUS);
 }
 
-/* download via dst.part, so no half files; progress != NULL: show the size so far in the status line while it runs */
+/* Why the last scr_curl / unzip failed: curl's exit code (127 = could not run it, -1 = killed or never started)
+ * and the first line of what it printed. */
+static int scr_rc;
+static char scr_errline[120];
+
+static void scr_read_err(void)                            /* first line of SCR_ERR -> scr_errline */
+{
+    scr_errline[0] = 0;
+    FILE *f = fopen(SCR_ERR, "r");
+    if (!f) return;
+    if (fgets(scr_errline, sizeof scr_errline, f)) scr_errline[strcspn(scr_errline, "\r\n")] = 0;
+    else scr_errline[0] = 0;
+    fclose(f);
+}
+
+/* curl exit codes that mean "the certificate check failed" (35 handshake, 51/60 peer, 58/77 CA file) */
+static int scr_tls_rc(int rc) { return rc == 35 || rc == 51 || rc == 58 || rc == 60 || rc == 77; }
+
+/* a short reason for the toast (the status line is only 63 characters) */
+static const char *scr_why(int rc)
+{
+    static char b[40];
+    switch (rc) {
+    case 127: return "curl is missing";
+    case 6:   return "DNS lookup failed";
+    case 7:   return "cannot connect";
+    case 22:  return "server refused it";
+    case 23:  return "cannot write to SHARE";
+    case 28:  return "timed out";
+    case 35: case 51: case 58: case 60: case 77: return "TLS error (is the date right?)";
+    case 56: case 52: return "connection dropped";
+    default:  snprintf(b, sizeof b, "curl error %d", rc); return b;
+    }
+}
+
+/* download via dst.part, so no half files; progress != NULL: show the size so far in the status line while it runs.
+ * 0 = done; otherwise scr_rc / scr_errline say why. Transient errors are retried by curl itself. */
 static int scr_curl(const char *url, const char *dst, const char *progress)
 {
     char part[640];
     snprintf(part, sizeof part, "%s.part", dst);
     pid_t p = fork();
     if (p == 0) {
-        int nul = open("/dev/null", O_RDWR);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
-        execl("/bin/curl", "curl", "-fsSL", "--cacert", CA_FILE, "--connect-timeout", "15", "--speed-time", "30",
-              "--speed-limit", "100", "-o", part, url, (char *)NULL);
+        int nul = open("/dev/null", O_RDONLY), err = open(SCR_ERR, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); }
+        if (err >= 0) dup2(err, 2); else if (nul >= 0) dup2(nul, 2);
+        const char *a[28];
+        int n = 0;
+        a[n++] = "curl"; a[n++] = "-fsSL";
+        a[n++] = "--cacert"; a[n++] = CA_FILE;
+        a[n++] = "-A"; a[n++] = SCR_UA;                   /* some CDNs turn a bare curl/x.y user agent away */
+        a[n++] = "--connect-timeout"; a[n++] = "15";
+        a[n++] = "--speed-time"; a[n++] = "30"; a[n++] = "--speed-limit"; a[n++] = "100";
+        a[n++] = "--retry"; a[n++] = "2"; a[n++] = "--retry-delay"; a[n++] = "2";   /* the XR829 Wi-Fi drops now and then */
+        if (!progress) { a[n++] = "-m"; a[n++] = "60"; }  /* an image is small: never hang on one */
+        a[n++] = "-o"; a[n++] = part; a[n++] = url; a[n] = NULL;
+        execv("/bin/curl", (char *const *)a);
         _exit(127);
     }
     int st = -1, done = p < 0 ? -1 : 0;
@@ -166,8 +218,76 @@ static int scr_curl(const char *url, const char *dst, const char *progress)
         if (!stat(part, &sb)) scr_say("%s %lld MB", progress, (long long)(sb.st_size >> 20));
         usleep(500000);
     }
-    if (done < 0 || !WIFEXITED(st) || WEXITSTATUS(st) || rename(part, dst)) { unlink(part); return -1; }
+    scr_rc = done < 0 || !WIFEXITED(st) ? -1 : WEXITSTATUS(st);
+    scr_errline[0] = 0;
+    if (!scr_rc && rename(part, dst)) { scr_rc = 23; snprintf(scr_errline, sizeof scr_errline, "rename: %s", strerror(errno)); }
+    if (!scr_rc) return 0;
+    if (!scr_errline[0]) scr_read_err();
+    unlink(part);
+    return -1;
+}
+
+/* ---- the clock ---- */
+static long scr_days(int y, int m, int d)                 /* days from 1970-01-01 to a civil date */
+{
+    y -= m <= 2;
+    long era = (y >= 0 ? y : y - 399) / 400;
+    long yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+static int scr_month(const char *s)                       /* "Jan".."Dec" -> 1..12, 0 = not a month */
+{
+    static const char names[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    for (int i = 0; i < 12; i++) if (!strncasecmp(s, names + 3 * i, 3)) return i + 1;
     return 0;
+}
+static time_t scr_build_time(void)                        /* the day this launcher was built: the clock is never before it */
+{
+    char mon[8] = "";
+    int d = 0, y = 0;
+    if (sscanf(__DATE__, "%3s %d %d", mon, &d, &y) != 3 || !scr_month(mon)) return SCR_MIN_TIME;
+    long t = scr_days(y, scr_month(mon), d) * 86400L;
+    return t > SCR_MIN_TIME ? (time_t)t : SCR_MIN_TIME;
+}
+/* the "Date: Sat, 31 Jan 2026 02:00:41 GMT" line of an HTTP reply head -> epoch seconds, 0 = none */
+static time_t scr_http_date(const char *hdr)
+{
+    for (const char *l = hdr; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+        char mon[8] = "";
+        int d, y, h, mi, s;
+        if (strncasecmp(l, "date:", 5)) continue;
+        if (sscanf(l + 5, " %*[A-Za-z,] %d %3s %d %d:%d:%d", &d, mon, &y, &h, &mi, &s) != 6 || !scr_month(mon)) continue;
+        long t = scr_days(y, scr_month(mon), d) * 86400L + h * 3600L + mi * 60L + s;
+        return t >= SCR_MIN_TIME ? (time_t)t : 0;
+    }
+    return 0;
+}
+/* Plain HTTP has no certificate to check, so the reply's Date: header tells the time even when the clock is wrong.
+ * Sets the system clock (UTC; the RTC is left alone) when it is more than 5 minutes off. 1 = the clock was changed. */
+static int scr_clock_sync(void)
+{
+    static const char *const urls[] = {"http://connectivitycheck.gstatic.com/generate_204", "http://1.1.1.1/"};
+    for (int u = 0; u < 2; u++) {
+        char hdr[2048];
+        const char *const a[] = {"/bin/curl", "-s", "-I", "-m", "8", "-A", SCR_UA, urls[u], NULL};
+        if (run_cmd(a, hdr, sizeof hdr, 12)) continue;
+        time_t web = scr_http_date(hdr), now = time(NULL);
+        if (!web) continue;
+        long off = (long)(web - now);
+        if (off > -300 && off < 300) { glog("scraper: clock is right (%+ld s)", off); return 0; }
+        struct timespec ts = {web, 0};
+        if (clock_settime(CLOCK_REALTIME, &ts)) { glog("scraper: clock is %ld s off, cannot set it: %s", off, strerror(errno)); return 0; }
+        glog("scraper: clock was %ld s off (%ld), set from %s", off, (long)now, urls[u]);
+        return 1;
+    }
+    glog("scraper: could not read the time from the web");
+    return 0;
+}
+
+static void scr_fail(const char *what)                    /* toast + log, with the reason */
+{
+    scr_say("%s: %s", what, scr_why(scr_rc));
+    glog("scraper: %s: curl rc=%d (%s) %s", what, scr_rc, scr_why(scr_rc), scr_errline);
 }
 
 /* the database's Metadata.xml, unpacked to a pipe (no shell involved); scr_unzip_end() = 0 when unzip finished cleanly */
@@ -179,9 +299,10 @@ static FILE *scr_unzip(void)
     scr_up = fork();
     if (scr_up < 0) { close(pf[0]); close(pf[1]); return NULL; }
     if (!scr_up) {
-        int nul = open("/dev/null", O_RDWR);
+        int nul = open("/dev/null", O_RDWR), err = open(SCR_ERR, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         dup2(pf[1], 1); close(pf[0]); close(pf[1]);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 2); }
+        if (nul >= 0) dup2(nul, 0);
+        if (err >= 0) dup2(err, 2); else if (nul >= 0) dup2(nul, 2);
         execl("/bin/unzip", "unzip", "-p", SCR_ZIP, "Metadata.xml", (char *)NULL);
         _exit(127);
     }
@@ -190,11 +311,14 @@ static FILE *scr_unzip(void)
     if (!f) { close(pf[0]); kill(scr_up, SIGKILL); waitpid(scr_up, NULL, 0); }
     return f;
 }
-static int scr_unzip_end(FILE *f)
+static int scr_unzip_end(FILE *f)                         /* 0 = unzip finished cleanly; else scr_rc / scr_errline say why */
 {
     int st = -1;
     fclose(f);
-    return waitpid(scr_up, &st, 0) == scr_up && WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : -1;
+    int ok = waitpid(scr_up, &st, 0) == scr_up && WIFEXITED(st) && !WEXITSTATUS(st);
+    scr_rc = ok ? 0 : WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (!ok) scr_read_err();
+    return ok ? 0 : -1;
 }
 
 static int scr_have_art(const char *dir, const char *base)
@@ -241,24 +365,43 @@ static int scr_collect(struct want *w)
 static void scr_work(int update_only)                    /* the child */
 {
     mkdir(SCR_DIR, 0777);
+    glog("scraper: %s run, clock %ld", update_only ? "database update" : "scrape", (long)time(NULL));
     if (update_only || access(SCR_ZIP, R_OK)) {
         scr_say("Downloading database...");
-        if (scr_curl("https://gamesdb.launchbox-app.com/Metadata.zip", SCR_ZIP, "Downloading database")) { scr_say("Database download failed"); return; }
+        if (time(NULL) < scr_build_time()) scr_clock_sync();      /* certificates are not valid "before" they were issued */
+        int bad = scr_curl("https://gamesdb.launchbox-app.com/Metadata.zip", SCR_ZIP, "Downloading database");
+        if (bad && scr_tls_rc(scr_rc) && scr_clock_sync()) {      /* the date was wrong, now it is not: once more */
+            scr_say("Downloading database...");
+            bad = scr_curl("https://gamesdb.launchbox-app.com/Metadata.zip", SCR_ZIP, "Downloading database");
+        }
+        if (bad) { scr_fail("Database download failed"); return; }
+        glog("scraper: database downloaded");
         if (update_only) { scr_say("Database updated"); return; }
     }
     struct want *w = malloc(SCR_MAX * sizeof *w);
     if (!w) { scr_say("Out of memory"); return; }
-    int n = scr_collect(w), found = 0;
+    int n = scr_collect(w), found = 0, failed = 0, streak = 0;
     if (!n) { scr_say("No games are missing art"); return; }
+    glog("scraper: %d games without art", n);
     for (int pass = 0; pass < 2; pass++) {
         if (pass) scr_say("Finding art (a few minutes)...");
         else scr_say("Matching %d games (a few minutes)...", n);
         qsort(w, (size_t)n, sizeof *w, pass ? scr_by_id : scr_by_key);
         FILE *f = scr_unzip();
-        if (!f) { scr_say("Cannot run unzip"); return; }
+        if (!f) { scr_say("Cannot run unzip"); glog("scraper: cannot start unzip: %s", strerror(errno)); return; }
         (pass ? scr_images : scr_games)(f, w, n);
-        if (scr_unzip_end(f)) { unlink(SCR_ZIP); scr_say("Database damaged: start again"); return; }
+        if (scr_unzip_end(f)) {
+            glog("scraper: unzip failed (rc=%d) %s", scr_rc, scr_errline);
+            unlink(SCR_ZIP);
+            scr_say("Database damaged: start again");
+            return;
+        }
     }
+    int matched = 0, with_art = 0;
+    for (int i = 0; i < n; i++) { matched += w[i].id != 0; with_art += w[i].file[0] != 0; }
+    glog("scraper: %d of %d games matched the database, %d have art", matched, n, with_art);
+    if (!matched) { scr_say("No titles matched the database"); return; }
+    if (!with_art) { scr_say("Matched %d games, but none has art", matched); return; }
     for (int i = 0; i < n; i++) {
         if (!w[i].file[0]) continue;
         const char *dot = strrchr(w[i].file, '.');
@@ -270,10 +413,17 @@ static void scr_work(int update_only)                    /* the child */
         mkdir(dst, 0777);
         snprintf(dst, sizeof dst, SHARE_MNT "/boxart/%s/%s%s", w[i].dir, w[i].base, !strcasecmp(dot, ".png") ? ".png" : ".jpg");
         snprintf(url, sizeof url, "https://images.launchbox-app.com/%s", w[i].file);
-        if (!scr_curl(url, dst, NULL)) found++;
+        if (!scr_curl(url, dst, NULL)) { found++; streak = 0; continue; }
+        failed++;
+        streak++;
+        if (failed <= 10) glog("scraper: %s failed: curl rc=%d (%s) %s", url, scr_rc, scr_why(scr_rc), scr_errline);
+        /* a dead connection or a refusing server fails every image alike: stop instead of grinding through thousands */
+        if (streak >= (found ? 25 : 8)) { scr_fail("Art download failed"); return; }
     }
     sync();
-    scr_say("Done: %d of %d games got art", found, n);
+    glog("scraper: done, %d of %d got art, %d downloads failed", found, n, failed);
+    if (failed) scr_say("Done: %d of %d games got art (%d failed)", found, n, failed);
+    else scr_say("Done: %d of %d games got art", found, n);
 }
 
 /* ---- menu side ---- */
