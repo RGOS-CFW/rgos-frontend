@@ -2578,6 +2578,18 @@ static void wifi_diag(void)
     glog("wifi: %s -> %s", status_msg, path);
 }
 
+/* wpa_supplicant keeps an internal "disconnected" flag (set by `wpa_cli disconnect`, which Forget uses) that makes it
+ * log "Disconnected - do not scan" and never associate, no matter how often it is reconfigured: the saved network
+ * is loaded but nothing ever tries it, so the right password still ended in "association failed". `reconnect`
+ * clears the flag and starts the connection. */
+static void wifi_kick(void)
+{
+    const char *const en[] = {"/bin/wpa_cli", "-p", WPA_CTRL, "-i", wifi_if, "enable_network", "all", NULL};
+    const char *const rc[] = {"/bin/wpa_cli", "-p", WPA_CTRL, "-i", wifi_if, "reconnect", NULL};
+    run_cmd(en, NULL, 0, 5);
+    run_cmd(rc, NULL, 0, 5);
+}
+
 static int wifi_start(void)                               /* 0 = running; -1 = status_msg says why */
 {
     if (wifi_on) return 0;
@@ -2597,6 +2609,7 @@ static int wifi_start(void)                               /* 0 = running; -1 = s
     wifi_on = 1;                                           /* allow status polling while DHCP starts */
     int dh_rc = run_cmd(dh, NULL, 0, 15);
     if (dh_rc != 0) glog("wifi: dhcpcd start returned %d on %s", dh_rc, wifi_if);
+    if (saved_ssid[0]) wifi_kick();                        /* a saved network: connect to it now */
     wifi_enabled = 1;
     wifi_cfg_save();
     return 0;
@@ -2661,6 +2674,7 @@ static int wifi_connect(const char *ssid, const char *psk)   /* saves the networ
     wifi_write_wpa_conf();
     const char *const rc[] = {"/bin/wpa_cli", "-p", WPA_CTRL, "-i", wifi_if, "reconfigure", NULL};
     run_cmd(rc, NULL, 0, 5);
+    wifi_kick();                                           /* reconfigure alone leaves a "disconnected" supplicant idle */
     wifi_associated = 0;
     for (int i = 0; i < 40; i++) {
         sleep(1);
