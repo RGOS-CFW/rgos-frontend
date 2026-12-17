@@ -391,6 +391,7 @@ static volatile sig_atomic_t suspend_requested;
 static long resume_quiet_until;                          /* now_ms() until which power/lid events are ignored (set on resume) */
 static int ev_fd[MAX_EV];
 static int ev_is_pad[MAX_EV];
+static unsigned char ev_skip[MAX_EV];                    /* event node is the launcher's own uinput pad: never read it back */
 static int uin_fd = -1;
 static char ev_name[MAX_EV][40];
 static unsigned long ev_cnt[MAX_EV];
@@ -4410,10 +4411,19 @@ static void ev_scan(void)
 {
     char path[32];
     for (int i = 0; i < MAX_EV; i++) {
-        if (ev_fd[i] > 0) continue;
+        if (ev_fd[i] > 0 || ev_skip[i]) continue;
         snprintf(path, sizeof path, "/dev/input/event%d", i);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
+        {   /* The virtual "RGOS Pad" (uin_open) already carries the translated layout. Reading it back would
+             * run its output through evmap a second time and scramble every non-default mapping. */
+            struct input_id id;
+            if (ioctl(fd, EVIOCGID, &id) == 0 && id.bustype == BUS_VIRTUAL && id.vendor == 0x474f && id.product == 0x0001) {
+                ev_skip[i] = 1;
+                close(fd);
+                continue;
+            }
+        }
         ev_fd[i] = fd;
         ev_cnt[i] = 0;
         memset(ev_abs_valid[i], 0, sizeof ev_abs_valid[i]);
@@ -5466,6 +5476,39 @@ static void uin_release(void)
 
 static pid_t game_pid = -1;
 
+/* RetroArch's linuxraw joypad driver numbers pads by /dev/input/jsN. The handheld's own pad also has a
+ * js node (and appears first), so a fixed index 0 can land on the raw device instead of the "RGOS Pad"
+ * that carries the input-mapper layout. Find our pad's js number and write it to an --appendconfig file. */
+static int rgos_pad_js_index(void)
+{
+    for (int tries = 0; tries < 10; tries++) {
+        for (int n = 0; n < 16; n++) {
+            char path[64], name[64] = "";
+            snprintf(path, sizeof path, "/sys/class/input/js%d/device/name", n);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            if (fgets(name, sizeof name, f)) name[strcspn(name, "\r\n")] = 0;
+            fclose(f);
+            if (!strcmp(name, "RGOS Pad")) return n;
+        }
+        usleep(100 * 1000);                              /* the js node can lag the uinput device */
+    }
+    return -1;
+}
+
+static int rgos_write_input_cfg(char *out, size_t n)
+{
+    int js = rgos_pad_js_index();
+    if (js < 0) { glog("input: RGOS Pad has no /dev/input/js node, leaving joypad index at the config default"); return 0; }
+    snprintf(out, n, "/tmp/rgos-input.cfg");
+    FILE *f = fopen(out, "w");
+    if (!f) { out[0] = 0; return 0; }
+    fprintf(f, "input_player1_joypad_index = \"%d\"\n", js);
+    fclose(f);
+    glog("input: RGOS Pad is /dev/input/js%d, RetroArch player 1 pinned to it", js);
+    return 1;
+}
+
 /* Suspend the whole Linux system, not just the frontend. The kernel freezes every
  * userspace process and device driver; a KEY_POWER wake event returns here. */
 static int system_suspend(void)
@@ -5560,6 +5603,8 @@ static int launch_game(int s, const char *rom)
         snprintf(hdr, sizeof hdr, "env: RGOS_ASPECT=%s RGOS_FB=%s LD_LIBRARY_PATH=/lib:/lib64", SYSTEMS[s].aspect, fb_env);
         log_line(ra_log, hdr);
     }
+    char input_cfg[64] = "";
+    if (uin_fd >= 0) rgos_write_input_cfg(input_cfg, sizeof input_cfg);
     pid_t p = fork();
     if (p < 0) {
         glog("launch failed: fork: %s", strerror(errno));
@@ -5576,6 +5621,9 @@ static int launch_game(int s, const char *rom)
         if (fb_env[0]) setenv("RGOS_FB", fb_env, 1);      /* same geometry/rotation as the launcher */
         setenv("HOME", "/tmp", 1);
         setenv("LD_LIBRARY_PATH", "/lib:/lib64", 1);      /* Buildroot's glibc may search lib64 only */
+        if (input_cfg[0])
+            execl("/bin/retroarch", "retroarch", "--verbose", "--config", "/etc/retroarch.cfg",
+                  "--appendconfig", input_cfg, "-L", core, path, (char *)NULL);
         execl("/bin/retroarch", "retroarch", "--verbose", "--config", "/etc/retroarch.cfg", "-L", core, path,
               (char *)NULL);
         fprintf(stderr, "RG OS: exec /bin/retroarch failed: %s\n", strerror(errno));
