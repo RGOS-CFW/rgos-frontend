@@ -1,7 +1,8 @@
 # rgos-frontend
 
-The RG OS frontend: `launcher.c` (launcher UI, game start, in-game menu, settings), with its generated
-`font.h` / `tzdata.h`, `stb_image.h` and the Inter font licence.
+The RG OS frontend: `launcher.c` (launcher UI, game start, in-game menu, settings), `scraper.h` (Settings >
+Scraper: LaunchBox box art, included by `launcher.c`), with its generated `font.h` / `tzdata.h`, `stb_image.h`
+and the Inter font licence.
 
 This repo is not built on its own. The [RGOS](https://github.com/RGOS-CFW/RGOS) build (`./build.sh`) clones it
 (`scripts/fetch-frontend.sh`) and compiles it as the Buildroot package `rgos-launcher`, using the shared

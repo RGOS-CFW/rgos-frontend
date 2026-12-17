@@ -837,7 +837,7 @@ static void icon(int kind, int cx, int cy, int sz, rgb fg, rgb bg)
 }
 
 /* ---- launcher UI ---- */
-enum { SC_HOME, SC_GAMES, SC_SETTINGS, SC_ROMS, SC_SPLASH, SC_GENERAL, SC_TZ, SC_FAV, SC_HIST, SC_CONTROLLER, SC_CUSTOM, SC_HOMELAYOUT, SC_CONN, SC_WIFI, SC_PASS };
+enum { SC_HOME, SC_GAMES, SC_SETTINGS, SC_ROMS, SC_SPLASH, SC_GENERAL, SC_TZ, SC_FAV, SC_HIST, SC_CONTROLLER, SC_CUSTOM, SC_HOMELAYOUT, SC_CONN, SC_WIFI, SC_PASS, SC_SCRAPER };
 enum { HB_GAMES, HB_FAV, HB_HIST, HB_SETTINGS, HB_RESTART, HB_POWER, NBTN };   /* home buttons, row by row */
 static const char *const BTN_LABEL[NBTN] = {"Games", "Favorites", "History", "Settings", "Restart", "Power off"};
 static const char *const BTN_DESC[NBTN] = {"Browse your library by system", "Your starred games", "Recently played games",
@@ -2021,7 +2021,8 @@ __attribute__((unused)) static void hist_add(int s, const char *rom)   /* a game
 
 static void set_row(int i, struct row *r)
 {
-    snprintf(r->label, sizeof r->label, i == 0 ? "General" : i == 1 ? "Controller" : i == 2 ? "Customizability" : "Connectivity");
+    snprintf(r->label, sizeof r->label, i == 0 ? "General" : i == 1 ? "Controller" : i == 2 ? "Customizability" :
+             i == 3 ? "Connectivity" : "Scraper");
     r->kind = RK_CHEV;
 }
 #if DEV_HAS_STICKS
@@ -2857,13 +2858,16 @@ static void core_make_dirs(void)
     snprintf(p, sizeof p, "%s/install", cores_dir);
     mkdir(p, 0777);
 }
-#define NSET 4
+/* ---- Scraper (Settings > Scraper): box art from the LaunchBox Games Database, see scraper.h ---- */
+#include "scraper.h"
+
+#define NSET 5
 #define NHL (NBTN + 2)
 #define NGEN 3
 
 /* how deep a screen is: moving to a deeper one slides in from the right, back to a shallower one from the left */
 static const int SC_DEPTH[] = {[SC_HOME] = 0, [SC_GAMES] = 1, [SC_SETTINGS] = 1, [SC_ROMS] = 2, [SC_SPLASH] = 0,
-                               [SC_GENERAL] = 2, [SC_TZ] = 3, [SC_FAV] = 1, [SC_HIST] = 1, [SC_CONTROLLER] = 2, [SC_CUSTOM] = 2, [SC_HOMELAYOUT] = 3, [SC_CONN] = 2, [SC_WIFI] = 3, [SC_PASS] = 4};
+                               [SC_GENERAL] = 2, [SC_TZ] = 3, [SC_FAV] = 1, [SC_HIST] = 1, [SC_CONTROLLER] = 2, [SC_CUSTOM] = 2, [SC_HOMELAYOUT] = 3, [SC_CONN] = 2, [SC_WIFI] = 3, [SC_PASS] = 4, [SC_SCRAPER] = 2};
 
 __attribute__((unused)) static void ui_enter(int from, int to)                  /* a different screen is about to be drawn */
 {
@@ -2883,6 +2887,11 @@ static void draw_screen(int screen, int sel)
 
     if (screen == SC_SETTINGS) {
         draw_list(screen, "Settings", NSET, set_sel, &set_top, set_row, "Nothing here yet", "A=Open,B=Back");
+        draw_diag();
+        return;
+    }
+    if (screen == SC_SCRAPER) {
+        draw_list(screen, "Scraper", NSCR, scr_sel, &scr_top, scr_row, "Nothing here yet", "A=Select,B=Back");
         draw_diag();
         return;
     }
@@ -3750,6 +3759,9 @@ int main(int argc, char **argv)
         sys_sel = 0;
         for (int i = 0; i < NSYS; i++) vis_sys[i] = i;
         vis_n = NSYS;
+        for (int i = 0; i < NSYS; i++) if (scr_has_plat(SYSTEMS[i].dir)) scr_list[scr_n++] = i;      /* Settings > Scraper */
+        scr_mask = 1ull << 0 | 1ull << 2 | 1ull << 12;
+        scr_sel = sel;
     }
     ev_fd[0] = 6; strcpy(ev_name[0], "axp2202-pek"); ev_cnt[0] = 2;
     ev_fd[1] = 7; strcpy(ev_name[1], "Pad Controller"); ev_cnt[1] = 18;
@@ -5447,6 +5459,7 @@ static int launch_game(int s, const char *rom)
         cores_pre_done = 0;                               /* core missing: retry the preinstall now (it is a no-op once .preinstalled exists) */
         cores_preinstall();
     }
+    scr_stop();                                           /* a scrape in the background would fight the game for CPU and network */
     glog("launch: system '%s', rom '%s', core %s", SYSTEMS[s].dir, rom, core);
     if (payload_load() < 0) {                             /* first start: unpack RetroArch from the SD card */
         glog("launch failed: payload: %s (errno %d: %s)", status_msg, errno, strerror(errno));
@@ -5758,6 +5771,13 @@ int main(void)
             if (share_mounted && game_pid <= 0 && !wifi_boot_done) { wifi_boot_done = 1; wifi_resume(); dirty = 1; }   /* saved switch is on: bring Wi-Fi up at startup */
             last_try = t;
         }
+        {                                                 /* Settings > Scraper: reap the finished run, follow its progress line */
+            static long scr_poll_t;
+            if (scr_pid > 0 && t - scr_poll_t >= 250) {
+                scr_poll_t = t;
+                if (scr_poll(screen == SC_SCRAPER) && screen == SC_SCRAPER) dirty = 1;
+            }
+        }
 
         struct pollfd pf[MAX_PORT + MAX_EV];
         int n = 0, pidx[MAX_PORT], evi[MAX_EV];
@@ -6046,7 +6066,19 @@ int main(void)
                 else if (k == K_A && set_sel == 1) { status_msg[0] = 0; screen = SC_CONTROLLER; }
                 else if (k == K_A && set_sel == 2) { status_msg[0] = 0; screen = SC_CUSTOM; }
                 else if (k == K_A && set_sel == 3) { status_msg[0] = 0; wifi_resume(); wifi_status(); conn_sel = conn_top = 0; screen = SC_CONN; }
+                else if (k == K_A && set_sel == 4) { status_msg[0] = 0; scr_enter(); screen = SC_SCRAPER; }
                 else if (k == K_B) { sel = home_pos(HB_SETTINGS); screen = SC_HOME; }   /* back on the Settings button, wherever the layout put it */
+            } else if (screen == SC_SCRAPER) {
+                if (k == K_UP) scr_sel = (scr_sel + NSCR - 1) % NSCR;
+                else if (k == K_DOWN) scr_sel = (scr_sel + 1) % NSCR;
+                else if (k == K_LEFT) scr_sel = scr_sel >= 5 ? scr_sel - 5 : 0;                     /* page through the system list */
+                else if (k == K_RIGHT) scr_sel = scr_sel + 5 < NSCR ? scr_sel + 5 : NSCR - 1;
+                else if (k == K_A) {
+                    status_msg[0] = 0;
+                    if (scr_sel < 2 && scr_pid <= 0 && wifi_on) wifi_status();       /* is the connection really still up? */
+                    scr_press(scr_sel, wifi_ip[0] != 0);
+                }
+                else if (k == K_B) { status_msg[0] = 0; screen = SC_SETTINGS; }   /* a run in progress carries on in the background */
             } else if (screen == SC_GENERAL) {
                 if (k == K_UP) gen_sel = (gen_sel + NGEN - 1) % NGEN;
                 else if (k == K_DOWN) gen_sel = (gen_sel + 1) % NGEN;
