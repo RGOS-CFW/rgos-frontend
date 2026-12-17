@@ -5746,6 +5746,7 @@ int main(void)
     unsigned long seen = 0, logged = 0;
     long follow_t = 0;                                    /* last LED follow step */
     int wifi_boot_done = 0;                               /* saved Wi-Fi state restored once the share is mounted */
+    int wifi_retries = 0; long wifi_retry_t = 0;          /* that start can fail early in boot: try a few more times */
 
     for (;;) {
         long t = now_ms();
@@ -5768,7 +5769,15 @@ int main(void)
                 } else wifi_failed_if[0] = 0;
                 wifi_status(); dirty = 1;
             }
-            if (share_mounted && game_pid <= 0 && !wifi_boot_done) { wifi_boot_done = 1; wifi_resume(); dirty = 1; }   /* saved switch is on: bring Wi-Fi up at startup */
+            if (share_mounted && game_pid <= 0 && !wifi_boot_done) { wifi_boot_done = 1; wifi_resume(); wifi_retry_t = now_ms(); dirty = 1; }   /* saved switch is on: bring Wi-Fi up at startup */
+            char wifi_late[24];
+            if (wifi_boot_done && wifi_enabled && !wifi_on && wifi_retries < 6 && now_ms() - wifi_retry_t >= 10000 && game_pid <= 0 &&
+                screen != SC_PASS && screen != SC_SPLASH && !wifi_pick_if(wifi_late, sizeof wifi_late)) {
+                wifi_retries++;
+                glog("wifi: still off after startup, retry %d on %s", wifi_retries, wifi_late);
+                if (wifi_start() != 0) glog("wifi: retry failed: %s", status_msg);
+                wifi_retry_t = now_ms(); dirty = 1;
+            }
             last_try = t;
         }
         {                                                 /* Settings > Scraper: reap the finished run, follow its progress line */
