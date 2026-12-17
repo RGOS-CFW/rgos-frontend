@@ -31,7 +31,7 @@ static const struct { const char *dir, *platform; } SCR_PLAT[] = {
 static const char *const SCR_TYPES[] = {"Box - 3D", "Cart - 3D", "Box - Front", "Box - Front - Reconstructed",
     "Fanart - Box - Front", "Cart - Front", "Screenshot - Game Title", "Screenshot - Gameplay"};
 
-struct want { const char *platform, *dir; char base[96], key[96], file[96]; long id; int rank; };
+struct want { const char *platform, *dir; char base[96], key[96], file[96]; long id; int rank; long fid; int fdiff; };   /* fid: closest near-miss title, used only if there is no exact match */
 
 static pid_t scr_pid = -1;
 static int scr_has_plat(const char *dir)                  /* does LaunchBox have this system's games? */
@@ -43,12 +43,30 @@ static unsigned long long scr_mask;                       /* selected systems, b
 static int scr_list[64], scr_n, scr_sel, scr_top;         /* systems that have games */
 
 /* "Legend of Zelda, The - A Link (USA).sfc" and "The Legend of Zelda: A Link" give the same key */
+static char scr_fold(unsigned char c2)                    /* the second byte of a UTF-8 \xC3.. Latin letter -> its plain letter, 0 = none */
+{
+    if (c2 >= 0x80 && c2 <= 0x85) return 'a';  if (c2 == 0x87) return 'c';
+    if (c2 >= 0x88 && c2 <= 0x8B) return 'e';  if (c2 >= 0x8C && c2 <= 0x8F) return 'i';
+    if (c2 == 0x91) return 'n';                if ((c2 >= 0x92 && c2 <= 0x96) || c2 == 0x98) return 'o';
+    if (c2 >= 0x99 && c2 <= 0x9C) return 'u';  if (c2 == 0x9D) return 'y';
+    if (c2 >= 0xA0 && c2 <= 0xA5) return 'a';  if (c2 == 0xA7) return 'c';
+    if (c2 >= 0xA8 && c2 <= 0xAB) return 'e';  if (c2 >= 0xAC && c2 <= 0xAF) return 'i';
+    if (c2 == 0xB1) return 'n';                if ((c2 >= 0xB2 && c2 <= 0xB6) || c2 == 0xB8) return 'o';
+    if (c2 >= 0xB9 && c2 <= 0xBC) return 'u';  if (c2 == 0xBD || c2 == 0xBF) return 'y';
+    return 0;
+}
 static void scr_key(const char *s, char *out, size_t n)
 {
     size_t o = 0, w = 0;
     char word[96];
     for (;; s++) {
         unsigned char c = (unsigned char)*s;
+        char fc;
+        if (c == 0xC3 && s[1] && (fc = scr_fold((unsigned char)s[1]))) {   /* "Pokémon" and "Pokemon" are the same title */
+            if (w < sizeof word - 1) word[w++] = fc;
+            s++;
+            continue;
+        }
         if (c && c != '(' && c != '[' && (isalnum(c) || c >= 128 || c == '\'')) {
             if (c != '\'' && w < sizeof word - 1) word[w++] = (char)tolower(c);
             continue;
@@ -96,6 +114,15 @@ static int scr_lower(const struct want *a, int n, const struct want *k, int (*cm
     return lo;
 }
 
+/* near-miss title: one key is the start of the other (a subtitle or edition suffix differs). Never across a sequel number
+ * ("mario" must not take "mario2"), and the shorter key must be most of the longer one. Closest wins. */
+static void scr_near(struct want *g, const char *tail, size_t shortlen, size_t longlen, long id)
+{
+    if (!id || isdigit((unsigned char)*tail) || shortlen * 100 < longlen * 55) return;
+    int diff = (int)(longlen - shortlen);
+    if (!g->fid || diff < g->fdiff) { g->fid = id; g->fdiff = diff; }
+}
+
 /* pass 1: give every wanted game its database id (w is sorted by platform + key) */
 static void scr_games(FILE *f, struct want *w, int n)
 {
@@ -110,6 +137,20 @@ static void scr_games(FILE *f, struct want *w, int n)
         scr_key(name, k.key, sizeof k.key);
         for (int i = scr_lower(w, n, &k, scr_by_key); i < n && !scr_by_key(&w[i], &k); i++)
             if (!w[i].id) w[i].id = atol(id);
+        size_t kl = strlen(k.key);
+        struct want p = k;
+        p.key[0] = 0;
+        int first = scr_lower(w, n, &p, scr_by_key);           /* any wanted game on this platform at all? */
+        if (kl >= 6 && first < n && !strcmp(w[first].platform, plat)) {
+            for (int i = scr_lower(w, n, &k, scr_by_key); i < n && !strcmp(w[i].platform, plat) && !strncmp(w[i].key, k.key, kl); i++)
+                scr_near(&w[i], w[i].key + kl, kl, strlen(w[i].key), atol(id));          /* the ROM's title is the longer one */
+            for (size_t l = 6; l < kl; l++) {                    /* the database's title is the longer one */
+                p = k;
+                p.key[l] = 0;
+                for (int i = scr_lower(w, n, &p, scr_by_key); i < n && !scr_by_key(&w[i], &p); i++)
+                    scr_near(&w[i], k.key + l, l, kl, atol(id));
+            }
+        }
         name[0] = plat[0] = id[0] = 0;
     }
 }
@@ -385,9 +426,9 @@ static void scr_work(int update_only)                    /* the child */
 {
     mkdir(SCR_DIR, 0777);
     glog("scraper: %s run, clock %ld", update_only ? "database update" : "scrape", (long)time(NULL));
+    scr_clock_sync();      /* always: the RTC can be wrong while still "after the build date", and a wrong date fails every https download, art included */
     if (update_only || access(SCR_ZIP, R_OK)) {
         scr_say("Downloading database...");
-        if (time(NULL) < scr_build_time()) scr_clock_sync();      /* certificates are not valid "before" they were issued */
         int bad = scr_curl("https://gamesdb.launchbox-app.com/Metadata.zip", SCR_ZIP, "Downloading database");
         if (bad && scr_tls_rc(scr_rc) && scr_clock_sync()) {      /* the date was wrong, now it is not: once more */
             scr_say("Downloading database...");
@@ -415,10 +456,17 @@ static void scr_work(int update_only)                    /* the child */
             scr_say("Database damaged: start again");
             return;
         }
+        if (!pass) {
+            int near = 0;
+            for (int i = 0; i < n; i++) if (!w[i].id && w[i].fid) { w[i].id = w[i].fid; near++; }
+            if (near) glog("scraper: %d games matched by near-miss title", near);
+        }
     }
     int matched = 0, with_art = 0;
     for (int i = 0; i < n; i++) { matched += w[i].id != 0; with_art += w[i].file[0] != 0; }
     glog("scraper: %d of %d games matched the database, %d have art", matched, n, with_art);
+    for (int i = 0, shown = 0; i < n && shown < 20; i++)
+        if (!w[i].id) { glog("scraper: no match for [%s] %s (key %s)", w[i].dir, w[i].base, w[i].key); shown++; }
     if (!matched) { scr_say("No titles matched the database"); return; }
     if (!with_art) { scr_say("Matched %d games, but none has art", matched); return; }
     for (int i = 0; i < n; i++) {
@@ -431,7 +479,9 @@ static void scr_work(int update_only)                    /* the child */
         snprintf(dst, sizeof dst, SHARE_MNT "/boxart/%s", w[i].dir);
         mkdir(dst, 0777);
         snprintf(dst, sizeof dst, SHARE_MNT "/boxart/%s/%s%s", w[i].dir, w[i].base, !strcasecmp(dot, ".png") ? ".png" : ".jpg");
-        if (!scr_image(w[i].file, dst)) { found++; streak = 0; continue; }
+        int bad = scr_image(w[i].file, dst);
+        if (bad && scr_tls_rc(scr_rc) && scr_clock_sync()) bad = scr_image(w[i].file, dst);   /* the date was wrong: once more */
+        if (!bad) { found++; streak = 0; continue; }
         failed++;
         streak++;
         if (failed <= 10) glog("scraper: %s failed over https and http: curl rc=%d (%s) %s", w[i].file, scr_rc, scr_why(scr_rc), scr_errline);
@@ -440,8 +490,10 @@ static void scr_work(int update_only)                    /* the child */
     }
     sync();
     glog("scraper: done, %d of %d got art, %d downloads failed", found, n, failed);
-    if (failed) scr_say("Done: %d of %d games got art (%d failed)", found, n, failed);
-    else scr_say("Done: %d of %d games got art", found, n);
+    if (!found && failed) { scr_fail("No art downloaded"); return; }       /* never say "Done" when nothing was scraped */
+    if (!found) scr_say("No art found for %d games", n);
+    else if (found == n) scr_say("Done: all %d games got art", n);
+    else scr_say("Got art for %d of %d; %d not found, %d failed", found, n, n - found - failed, failed);
 }
 
 /* ---- menu side ---- */
