@@ -89,6 +89,7 @@ static const struct { int bit; int key; } PADR_MAP[] = {
 static int evmap[14] = {BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
                         BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START,
                         BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT};
+static int ev_menu_key = BTN_MODE;                  /* evdev code of the MENU button (first-boot mapper step; BTN_MODE until set) */
 static int ev_axis_map[4] = {ABS_X, ABS_Y, ABS_RX, ABS_RY};
 static int ev_axis_sign[4] = {1, 1, 1, 1};
 static int uart_role_map[14] = {3,3,3,3,2,3,2,3,3,3,2,2,2,2};
@@ -105,13 +106,22 @@ static int mapper_uart_wait_neutral; /* block UART capture until both pad MCUs a
 static int mapper_wait_release, mapper_wait_dev, mapper_wait_type, mapper_wait_code;
 #endif
 static char mapper_text[128];
-static const char *const mapper_labels[18] = {"B button","A button","X button","Y button",
+/* Step order: 14 buttons, then (evdev targets only) the MENU button, then the stick axes. */
+static const char *const mapper_labels[19] = {"B button","A button","X button","Y button",
     "L1 shoulder","R1 shoulder","L2 trigger","R2 trigger","Select","Start",
     "D-pad Up","D-pad Down","D-pad Left","D-pad Right",
+    "MENU button (B = skip)",
     "Move LEFT stick LEFT","Move LEFT stick UP","Move RIGHT stick LEFT","Move RIGHT stick UP"};
-#if defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
-#define MAPPER_STEPS 18
+#if defined(RGOS_EVDEV_PAD)
+#define MAPPER_MENU_STEP 14
+#define MAPPER_AXIS0 15                             /* first stick step */
+#if DEV_HAS_STICKS
+#define MAPPER_STEPS 19
 #else
+#define MAPPER_STEPS 15
+#endif
+#else
+#define MAPPER_AXIS0 14
 #define MAPPER_STEPS 14
 #endif
 static void input_mapper_start(void);
@@ -1833,6 +1843,7 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     }
     CFG_APPEND("inputmapped=%d\nevmap=", mapper_done);
     for (int i = 0; i < 14; i++) CFG_APPEND("%s%d", i ? "," : "", evmap[i]);
+    CFG_APPEND("\nevmenu=%d", ev_menu_key);
     CFG_APPEND("\nevaxes=");
     for (int i = 0; i < 4; i++) CFG_APPEND("%s%d:%d", i ? "," : "", ev_axis_map[i], ev_axis_sign[i]);
     CFG_APPEND("\nuartmap=");
@@ -1904,6 +1915,9 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
             char tmp[256]; snprintf(tmp, sizeof tmp, "%s", line + 6); int vals[14], n = 0; char *save = NULL;
             for (char *t = strtok_r(tmp, ",", &save); t && n < 14; t = strtok_r(NULL, ",", &save)) vals[n++] = atoi(t);
             if (n == 14) for (int i = 0; i < 14; i++) if (vals[i] > 0 && vals[i] <= KEY_MAX) evmap[i] = vals[i];
+        } else if (!strncmp(line, "evmenu=", 7)) {
+            int v = atoi(line + 7);
+            if (v > 0 && v <= KEY_MAX) ev_menu_key = v;
         } else if (!strncmp(line, "evaxes=", 7)) {
             char tmp[128]; snprintf(tmp, sizeof tmp, "%s", line + 7); int codes[4], signs[4], n = 0; char *save = NULL;
             for (char *t = strtok_r(tmp, ",", &save); t && n < 4; t = strtok_r(NULL, ",", &save)) { int c, sg; if (sscanf(t, "%d:%d", &c, &sg) != 2 || c < 0 || c >= ABS_CNT || (sg != 1 && sg != -1)) break; codes[n] = c; signs[n++] = sg; }
@@ -3767,14 +3781,16 @@ static int run_inputmap_tests(const char *dir)
     char path[256];
     cfg_dir = dir; share_mounted = 1;
     mkdir(dir, 0777);
-    mapper_done = 1; evmap[0] = BTN_EAST; ev_axis_map[0] = ABS_Y; ev_axis_sign[0] = -1;
+    mapper_done = 1; evmap[0] = BTN_EAST; ev_axis_map[0] = ABS_Y; ev_axis_sign[0] = -1; ev_menu_key = BTN_THUMBL;
     uart_role_map[0] = R_PADL; uart_bit_map[0] = 6;
     bad += check(cfg_write(NULL) == 0, "input mapper: saved config");
-    mapper_done = 0; evmap[0] = BTN_SOUTH; ev_axis_map[0] = ABS_X; ev_axis_sign[0] = 1;
+    mapper_done = 0; evmap[0] = BTN_SOUTH; ev_axis_map[0] = ABS_X; ev_axis_sign[0] = 1; ev_menu_key = BTN_MODE;
     uart_role_map[0] = R_PADR; uart_bit_map[0] = 5;
     tz_loaded = 0; tz_load();
     bad += check(mapper_done == 1, "input mapper: first-boot completion survives reboot");
     bad += check(evmap[0] == BTN_EAST, "input mapper: evdev button code survives reload");
+    bad += check(ev_menu_key == BTN_THUMBL, "input mapper: MENU button code survives reload");
+    ev_menu_key = BTN_MODE;
     bad += check(ev_axis_map[0] == ABS_Y && ev_axis_sign[0] == -1, "input mapper: stick axis and polarity survive reload");
     bad += check(uart_role_map[0] == R_PADL && uart_bit_map[0] == 6, "input mapper: UART side and bit survive reload");
     snprintf(path, sizeof path, "%s/rgos.cfg", dir); unlink(path);
@@ -4279,7 +4295,7 @@ static void mapper_watchdog(void)
 {
     if (!mapper_active) return;
 #if defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
-    if (mapper_step >= 14 && mapper_step < MAPPER_STEPS) {       /* stick steps: skip them if no stick axis exists */
+    if (mapper_step >= MAPPER_AXIS0 && mapper_step < MAPPER_STEPS) {   /* stick steps: skip them if no stick axis exists */
         int sticks = 0;
         for (int d = 0; d < MAX_EV && !sticks; d++) {
             if (ev_fd[d] <= 0 || !ev_is_pad[d]) continue;
@@ -4330,11 +4346,27 @@ static int mapper_input_ready(void)
 }
 static int mapper_seen_evcode(int code)
 {
-    for (int i = 0; i < mapper_step; i++) if (evmap[i] == code) return 1;
+    for (int i = 0; i < mapper_step && i < 14; i++) if (evmap[i] == code) return 1;
     return 0;
 }
 static void mapper_capture_evdev(int dev, int code)
 {
+#if defined(RGOS_EVDEV_PAD)
+    if (mapper_active && mapper_step == MAPPER_MENU_STEP && code > 0 && code <= KEY_MAX) {
+        if (code == evmap[0]) {                          /* B = this unit has no MENU button (or keep the default) */
+            glog("input mapper: MENU button skipped, keeping 0x%x", ev_menu_key);
+        } else if (mapper_seen_evcode(code)) {
+            return;                                      /* already a game button: not usable as MENU */
+        } else {
+            ev_menu_key = code;
+            glog("input mapper: MENU button -> evdev key 0x%x", code);
+        }
+        mapper_wait_release = 1; mapper_wait_dev = dev;
+        mapper_wait_type = EV_KEY; mapper_wait_code = code;
+        mapper_advance();
+        return;
+    }
+#endif
     if (!mapper_active || mapper_step >= 14 || code <= 0 || code > KEY_MAX || mapper_seen_evcode(code)) return;
     evmap[mapper_step] = code;
 #if defined(RGOS_EVDEV_PAD)
@@ -4360,8 +4392,8 @@ static void mapper_capture_uart(int role, unsigned char edge)
 #if defined(RGOS_EVDEV_PAD)
 static void mapper_capture_axis(int dev, int code, int value)
 {
-    if (!mapper_active || mapper_step < 14 || mapper_step >= MAPPER_STEPS || code < 0 || code >= ABS_CNT || !ev_abs_valid[dev][code]) return;
-    int ax = mapper_step - 14, lo = ev_abs_min[dev][code], hi = ev_abs_max[dev][code];
+    if (!mapper_active || mapper_step < MAPPER_AXIS0 || mapper_step >= MAPPER_STEPS || code < 0 || code >= ABS_CNT || !ev_abs_valid[dev][code]) return;
+    int ax = mapper_step - MAPPER_AXIS0, lo = ev_abs_min[dev][code], hi = ev_abs_max[dev][code];
     int mid = ev_abs_center[dev][code];
     int span = value < mid ? mid - lo : hi - mid;
     if (span <= 0 || abs(value - mid) < span / 2) return;
@@ -4536,15 +4568,15 @@ static void ev_abs_dir(int i, int axis, int code, int value)      /* per-device 
 
 static void uin_ev_passthrough(int dev, const struct input_event *e);
 
-/* MENU button on evdev targets (RG35XX H, RG34XX-SP): BTN_MODE on the handheld's pad, or KEY_MENU on a
- * separate key node. It is a launcher control, never a game input: a click during a game opens the
+/* MENU button on evdev targets (RG35XX H, RG34XX-SP): the code picked in the first-boot input mapper
+ * (ev_menu_key, BTN_MODE by default; KEY_MENU is also accepted while the default is in use). It is a launcher control, never a game input: a click during a game opens the
  * in-game menu and MENU + START force quits, exactly like the MENU button of the UART pads. */
 static unsigned char ev_menu_held_dev[MAX_EV];
 static int gm_open;                                       /* in-game menu is showing (defined with the menu below) */
 static int ev_menu_code(int code)
 {
 #if defined(RGOS_EVDEV_PAD)
-    if (code != BTN_MODE && code != KEY_MENU) return 0;
+    if (code != ev_menu_key && !(ev_menu_key == BTN_MODE && code == KEY_MENU)) return 0;
     for (int i = 0; i < 14; i++) if (evmap[i] == code) return 0;     /* the player mapped it to a game button */
     return 1;
 #else
