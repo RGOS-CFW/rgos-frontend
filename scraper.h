@@ -86,9 +86,9 @@ static int scr_tag(const char *line, const char *tag, char *out, size_t n)   /* 
     size_t t = strlen(tag), o = 0;
     if (*line != '<' || strncmp(line + 1, tag, t) || line[1 + t] != '>') return 0;
     for (const char *p = line + t + 2; *p && *p != '<' && o + 1 < n; p++) {
-        static const char *const ent[][2] = {{"&amp;", "&"}, {"&apos;", "'"}, {"&#39;", "'"}, {"&quot;", "\""}};
+        static const char *const ent[][2] = {{"&amp;", "&"}, {"&apos;", "'"}, {"&#39;", "'"}, {"&quot;", "\""}, {"&lt;", "<"}, {"&gt;", ">"}};
         int hit = 0;
-        for (int i = 0; i < 4 && !hit; i++)
+        for (int i = 0; i < 6 && !hit; i++)
             if (!strncmp(p, ent[i][0], strlen(ent[i][0]))) { out[o++] = *ent[i][1]; p += strlen(ent[i][0]) - 1; hit = 1; }
         if (!hit) out[o++] = *p;
     }
