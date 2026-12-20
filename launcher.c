@@ -94,6 +94,10 @@ static int ev_axis_map[4] = {ABS_X, ABS_Y, ABS_RX, ABS_RY};
 static int ev_axis_sign[4] = {1, 1, 1, 1};
 static int uart_role_map[14] = {3,3,3,3,2,3,2,3,3,3,2,2,2,2};
 static int uart_bit_map[14] = {5,4,2,3,0,0,1,1,6,7,2,5,3,4};
+/* Smart Pro MCU stick sources: logical LX, LY, RX, RY -> UART role, frame axis, polarity. */
+static int uart_axis_role[4] = {2, 2, 3, 3};
+static int uart_axis_index[4] = {0, 1, 0, 1};
+static int uart_axis_sign[4] = {1, 1, 1, 1};
 static int mapper_done, mapper_active, mapper_step;
 static int mapper_gave_up;                          /* wizard timed out with no input at all: do not retry this session */
 static long mapper_step_ms;                         /* when the wizard last made progress (timeout base) */
@@ -112,6 +116,12 @@ static const char *const mapper_labels[19] = {"B button","A button","X button","
     "D-pad Up","D-pad Down","D-pad Left","D-pad Right",
     "MENU button (B = skip)",
     "Move LEFT stick LEFT","Move LEFT stick UP","Move RIGHT stick LEFT","Move RIGHT stick UP"};
+#if !defined(RGOS_EVDEV_PAD)
+static const char *const uart_mapper_labels[18] = {"B button","A button","X button","Y button",
+    "L1 shoulder","R1 shoulder","L2 trigger","R2 trigger","Select","Start",
+    "D-pad Up","D-pad Down","D-pad Left","D-pad Right",
+    "Move LEFT stick LEFT","Move LEFT stick UP","Move RIGHT stick LEFT","Move RIGHT stick UP"};
+#endif
 #if defined(RGOS_EVDEV_PAD)
 #define MAPPER_MENU_STEP 14
 #define MAPPER_AXIS0 15                             /* first stick step */
@@ -121,11 +131,20 @@ static const char *const mapper_labels[19] = {"B button","A button","X button","
 #define MAPPER_STEPS 15
 #endif
 #else
+#if DEV_HAS_STICKS
+#define MAPPER_AXIS0 14
+#define MAPPER_STEPS 18
+#else
 #define MAPPER_AXIS0 14
 #define MAPPER_STEPS 14
 #endif
+#endif
 static void input_mapper_start(void);
 static void mapper_capture_uart(int role, unsigned char edge);
+#if !defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
+struct port;
+static void mapper_capture_uart_axis(struct port *p);
+#endif
 
 /* ---- key queue + parsers (no hardware access, testable on the host) ---- */
 static int kq[64], kq_r, kq_w;
@@ -431,7 +450,8 @@ static void pad_feed(struct port *p, unsigned char c)
         if (mapper_uart_wait_neutral) {
             int held = 0;
             for (int i = 0; i < nports; i++)
-                if ((ports[i].role == R_PADL || ports[i].role == R_PADR) && ports[i].prev) held = 1;
+                if ((ports[i].role == R_PADL || ports[i].role == R_PADR) &&
+                    (ports[i].prev || abs(ports[i].sx) > 7000 || abs(ports[i].sy) > 7000)) held = 1;
             if (!held) mapper_uart_wait_neutral = 0;
         }
         if (!mapper_uart_wait_neutral) {
@@ -458,6 +478,9 @@ static void pad_feed(struct port *p, unsigned char c)
         if (flip_y) y = -y;
         p->sx = x; p->sy = y;
         stick_nav(p->nav, x, y);
+#if !defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
+        if (mapper_active && mapper_step >= MAPPER_AXIS0) mapper_capture_uart_axis(p);
+#endif
     }
 }
 
@@ -1860,6 +1883,9 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     CFG_APPEND("\nuartmap=");
     for (int i = 0; i < 14; i++) CFG_APPEND("%s%d:%d", i ? "," : "", uart_role_map[i], uart_bit_map[i]);
     CFG_APPEND("\n");
+    CFG_APPEND("uartaxes=");
+    for (int i = 0; i < 4; i++) CFG_APPEND("%s%d:%d:%d", i ? "," : "", uart_axis_role[i], uart_axis_index[i], uart_axis_sign[i]);
+    CFG_APPEND("\n");
 #undef CFG_APPEND
     if (share_atomic_write(cfg_dir, "rgos.cfg", b, (size_t)n, 0666)) return -1;
     return 0;
@@ -1937,6 +1963,18 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
             char tmp[256]; snprintf(tmp, sizeof tmp, "%s", line + 8); int roles[14], bits[14], n = 0; char *save = NULL;
             for (char *t = strtok_r(tmp, ",", &save); t && n < 14; t = strtok_r(NULL, ",", &save)) { int r, b; if (sscanf(t, "%d:%d", &r, &b) != 2 || (r != R_PADL && r != R_PADR) || b < 0 || b > 7) break; roles[n] = r; bits[n++] = b; }
             if (n == 14) for (int i = 0; i < 14; i++) { uart_role_map[i] = roles[i]; uart_bit_map[i] = bits[i]; }
+        } else if (!strncmp(line, "uartaxes=", 9)) {
+            char tmp[128]; snprintf(tmp, sizeof tmp, "%s", line + 9);
+            int roles[4], axes[4], signs[4], n = 0; char *save = NULL;
+            for (char *t = strtok_r(tmp, ",", &save); t && n < 4; t = strtok_r(NULL, ",", &save)) {
+                int r, a, sg;
+                if (sscanf(t, "%d:%d:%d", &r, &a, &sg) != 3 ||
+                    (r != R_PADL && r != R_PADR) || (a != 0 && a != 1) || (sg != 1 && sg != -1)) break;
+                roles[n] = r; axes[n] = a; signs[n++] = sg;
+            }
+            if (n == 4) for (int i = 0; i < 4; i++) {
+                uart_axis_role[i] = roles[i]; uart_axis_index[i] = axes[i]; uart_axis_sign[i] = signs[i];
+            }
         }
     }
     fclose(f);
@@ -4281,7 +4319,14 @@ static void uart_log(void)
 static void mapper_show_step(void)
 {
     mapper_step_ms = now_ms();
-    if (mapper_step < MAPPER_STEPS) snprintf(mapper_text, sizeof mapper_text, "INPUT %d/%d: %s", mapper_step + 1, MAPPER_STEPS, mapper_labels[mapper_step]);
+    if (mapper_step < MAPPER_STEPS) {
+#if defined(RGOS_EVDEV_PAD)
+        const char *label = mapper_labels[mapper_step];
+#else
+        const char *label = uart_mapper_labels[mapper_step];
+#endif
+        snprintf(mapper_text, sizeof mapper_text, "INPUT %d/%d: %s", mapper_step + 1, MAPPER_STEPS, label);
+    }
     else snprintf(mapper_text, sizeof mapper_text, "INPUT SETUP COMPLETE - SAVING");
     draw_msg(mapper_text); present(1);
 }
@@ -4395,11 +4440,38 @@ static void mapper_capture_uart(int role, unsigned char edge)
         for (int i = 0; i < mapper_step; i++) if (uart_role_map[i] == role && uart_bit_map[i] == bit) duplicate = 1;
         if (duplicate) continue;
         uart_role_map[mapper_step] = role; uart_bit_map[mapper_step] = bit;
-        glog("input mapper: %s -> %s bit %d", mapper_labels[mapper_step], role == R_PADL ? "left UART" : "right UART", bit);
+#if defined(RGOS_EVDEV_PAD)
+        glog("input mapper: UART button step %d -> role %d bit %d", mapper_step + 1, role, bit);
+#else
+        glog("input mapper: %s -> %s bit %d", uart_mapper_labels[mapper_step], role == R_PADL ? "left UART" : "right UART", bit);
+#endif
         mapper_advance();
         return;
     }
 }
+#if !defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
+static void mapper_capture_uart_axis(struct port *p)
+{
+    if (!mapper_active || mapper_uart_wait_neutral || mapper_step < MAPPER_AXIS0 || mapper_step >= MAPPER_STEPS || stick_fmt == SF_OFF) return;
+    int logical = mapper_step - MAPPER_AXIS0;
+    /* Each UART MCU owns one physical stick. Ignore the other side so incidental movement
+     * cannot map the wrong stick; detect whether the requested direction came over X or Y. */
+    if (p->role != (logical < 2 ? R_PADL : R_PADR)) return;
+    int source = abs(p->sx) >= abs(p->sy) ? 0 : 1;
+    int value = source ? p->sy : p->sx;
+    if (abs(value) < 16384) return;
+    for (int i = 0; i < logical; i++)
+        if (uart_axis_role[i] == p->role && uart_axis_index[i] == source) return;
+    uart_axis_role[logical] = p->role;
+    uart_axis_index[logical] = source;
+    uart_axis_sign[logical] = value < 0 ? 1 : -1;
+    glog("input mapper: %s -> %s UART axis %c sign %d",
+         uart_mapper_labels[mapper_step], p->role == R_PADL ? "left" : "right",
+         source ? 'Y' : 'X', uart_axis_sign[logical]);
+    mapper_uart_wait_neutral = 1;
+    mapper_advance();
+}
+#endif
 #if defined(RGOS_EVDEV_PAD)
 static void mapper_capture_axis(int dev, int code, int value)
 {
@@ -5515,7 +5587,10 @@ static void uin_sync(void)
     if (stick_fmt != SF_OFF)
         for (int i = 0; i < NPADAX; i++)
             for (int k = 0; k < nports; k++)
-                if (ports[k].fd >= 0 && ports[k].role == PADAX[i].role) { av[i] = PADAX[i].axis ? ports[k].sy : ports[k].sx; break; }
+                if (ports[k].fd >= 0 && ports[k].role == uart_axis_role[i]) {
+                    av[i] = (uart_axis_index[i] ? ports[k].sy : ports[k].sx) * uart_axis_sign[i];
+                    break;
+                }
     for (int i = 0; i < NPADAX; i++) axchg |= av[i] != uin_axv[i];
     unsigned diff = now ^ uin_cur;
     if (!diff && !axchg) return;
