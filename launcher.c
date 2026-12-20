@@ -1276,6 +1276,17 @@ static int ext_ok(const char *name, const char *exts)
 
 static int name_cmp(const void *a, const void *b) { return strcasecmp(a, b); }
 
+/* FAT, exFAT, and some FUSE filesystems report DT_UNKNOWN for every entry.
+ * Treating every non-DT_DIR entry as a ROM then exposes directories as games.
+ * Resolve unknown/symlink types against the directory instead. */
+static int rom_entry_is_file(DIR *d, const struct dirent *e)
+{
+    if (e->d_type == DT_REG) return 1;
+    if (e->d_type == DT_DIR) return 0;
+    struct stat st;
+    return fstatat(dirfd(d), e->d_name, &st, 0) == 0 && S_ISREG(st.st_mode);
+}
+
 __attribute__((unused)) static void scan_roms(int s)
 {
     char path[128];
@@ -1286,7 +1297,7 @@ __attribute__((unused)) static void scan_roms(int s)
     struct dirent *e;
     while ((e = readdir(d)) && rom_n < MAX_ROMS) {
         if (e->d_name[0] == '.' || strlen(e->d_name) >= sizeof rom_name[0]) continue;
-        if (e->d_type == DT_DIR || !ext_ok(e->d_name, SYSTEMS[s].exts)) continue;
+        if (!rom_entry_is_file(d, e) || !ext_ok(e->d_name, SYSTEMS[s].exts)) continue;
         strcpy(rom_name[rom_n++], e->d_name);
     }
     closedir(d);
@@ -1303,7 +1314,7 @@ __attribute__((unused)) static int sys_has_roms(int s)
     struct dirent *e;
     int found = 0;
     while (!found && (e = readdir(d)))
-        found = e->d_name[0] != '.' && e->d_type != DT_DIR && ext_ok(e->d_name, SYSTEMS[s].exts);
+        found = e->d_name[0] != '.' && rom_entry_is_file(d, e) && ext_ok(e->d_name, SYSTEMS[s].exts);
     closedir(d);
     return found;
 }
