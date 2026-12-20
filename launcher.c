@@ -4839,9 +4839,18 @@ static int share_try_mount(void)
         snprintf(p, sizeof p, "/sys/class/block/%s/uevent", e->d_name);
         FILE *f = fopen(p, "r");
         if (!f) continue;
-        while (fgets(line, sizeof line, f))
-            if (!strncasecmp(line, "PARTNAME=SHARE", 14) && (line[14] == '\n' || !line[14]))
+        while (fgets(line, sizeof line, f)) {
+            if (strncasecmp(line, "PARTNAME=", 9)) continue;
+            char *value = line + 9;
+            size_t len = strcspn(value, "\\r\\n");
+            /* Some kernels quote GPT PARTNAME values in sysfs uevents. */
+            if (len >= 2 && value[0] == '"' && value[len - 1] == '"') {
+                value++;
+                len -= 2;
+            }
+            if (len == 5 && !strncasecmp(value, "SHARE", 5))
                 snprintf(dev, sizeof dev, "/dev/%s", e->d_name);
+        }
         fclose(f);
     }
     if (d) closedir(d);
@@ -4856,8 +4865,14 @@ static int share_try_mount(void)
     }
     if (!dev[0]) return 0;
     mkdir(SHARE_MNT, 0755);
-    if (mount(dev, SHARE_MNT, "exfat", MS_NOATIME, NULL) == 0) { share_mounted = 1; share_make_dirs(); }
-    else fprintf(stderr, "RG OS: mount %s on " SHARE_MNT " failed: %s\n", dev, strerror(errno));
+    if (mount(dev, SHARE_MNT, "exfat", MS_NOATIME, NULL) == 0 ||
+        mount(dev, SHARE_MNT, "auto", MS_NOATIME, NULL) == 0) {
+        share_mounted = 1;
+        share_make_dirs();
+        fprintf(stderr, "RG OS: mounted SHARE (%s) on " SHARE_MNT "\\n", dev);
+    } else {
+        fprintf(stderr, "RG OS: mount %s on " SHARE_MNT " failed: %s\\n", dev, strerror(errno));
+    }
     return share_mounted;
 }
 
